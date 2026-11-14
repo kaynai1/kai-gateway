@@ -1,0 +1,11 @@
+{
+  "name": "@kai-gateway/opencode-modelscope-auth",
+  "version": "0.1.0",
+  "description": "OpenCode & Magpie provider plugin for ModelScope 魔搭 (modelscope.cn): paste an ms- access token; OpenAI-compatible chat on api-inference, live model list, 魔粒 balance and the daily login grant. Logic ported from ProvidersPlugin/Agent2Providers providers/modelscope.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": { ".": "./opencode2.mjs" },
+  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "README.md"],
+  "keywords": ["opencode", "opencode-plugin", "magpie", "modelscope", "魔搭"],
+  "private": true
+}

@@ -1,0 +1,9 @@
+{
+  "name": "kai-gateway-doubao-work",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "description": "豆包工作（Doubao Work）走网页接口：粘贴 Cookie 登录、HTTP 对话、每日签到 / 奖励领取、额度查询。逻辑移植自 Agent2Providers 的 doubaowork provider（仅个人使用）。",
+  "license": "SEE README"
+}

@@ -1,0 +1,22 @@
+// 版本更新说明：每次改 VERSION 时在最前面加一条（一两句话，中文）。网关更新后会把这里的内容推送到 QQ。
+export const CHANGES: Record<string, string> = {
+  "0.7.2": "备机只在真正接过请求时才回传数据，避免主机被旧数据覆盖。",
+  "0.7.1": "更新后自动发 QQ 通知（含更新内容）；备机自动跟随主机的代码和插件版本，只需部署主机。",
+  "0.7.0": "第二台 InstaBox 作为备机：主机被强制冷却时自动切过去，签到也由备机代跑，两台数据自动同步。",
+  "0.6.2": "休息、唤醒、启动时发 QQ 提醒；冷却期间访问返回中文提示。",
+  "0.6.1": "后台可设置健康探测间隔、QQ 告警和签到唤醒时刻。",
+  "0.6.0": "Claude Code / Codex 可用任意模型；余额耗尽预测；新增 Kuku、LobsterAI、Accio；补齐各平台成长任务。",
+};
+const cmp = (a: string, b: string) => {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+};
+/** from（不含）到 to（含）之间的更新说明，新的在前，最多 5 条 */
+export function changesBetween(from: string | undefined, to: string) {
+  return Object.keys(CHANGES)
+    .filter((v) => cmp(v, to) <= 0 && (!from || cmp(v, from) > 0))
+    .sort((a, b) => cmp(b, a))
+    .slice(0, 5)
+    .map((v) => `v${v}：${CHANGES[v]}`);
+}

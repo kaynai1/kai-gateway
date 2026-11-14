@@ -1,0 +1,11 @@
+{
+  "name": "@kai-gateway/opencode-accio-auth",
+  "version": "0.1.0",
+  "description": "OpenCode & Magpie provider plugin for Accio Work (阿里巴巴 accio.com / accio-ai.com): OAuth + PKCE browser login with a 127.0.0.1 callback (or pasted tokens), token refresh, live model list, ADK generateContent stream converted to OpenAI chat/completions, usage % + 积分. No check-in (upstream has none). Logic ported from ProvidersPlugin/Agent2Providers providers/accio.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": { ".": "./opencode2.mjs" },
+  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "README.md"],
+  "keywords": ["opencode", "opencode-plugin", "magpie", "accio", "阿里巴巴"],
+  "private": true
+}

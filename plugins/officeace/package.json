@@ -1,0 +1,11 @@
+{
+  "name": "@kai-gateway/opencode-officeace-auth",
+  "version": "0.1.0",
+  "description": "OpenCode & Magpie provider plugin for OfficeAce 果办 (华为云 AgentArts): server-friendly Huawei Cloud sign-in (cloud-side polling, PKCE + DPoP, no loopback) or paste the gateway Basic pair; OpenAI-compatible chat (always-stream upstream, reasoning budget), whitelisted model list, 积分 subscription usage and the daily bonus claim (签到 + 新人礼 in one call). Logic ported from Agent2Providers providers/officeace.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": { ".": "./opencode2.mjs" },
+  "files": ["index.mjs", "signer.mjs", "opencode.mjs", "opencode2.mjs", "README.md"],
+  "keywords": ["opencode", "opencode-plugin", "magpie", "officeace", "果办", "huaweicloud"],
+  "private": true
+}

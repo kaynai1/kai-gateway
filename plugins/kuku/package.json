@@ -1,0 +1,11 @@
+{
+  "name": "@kai-gateway/opencode-kuku-auth",
+  "version": "0.1.0",
+  "description": "OpenCode & Magpie provider plugin for KukuAI 库库 (kuku.baidu.com, 百度文库 GenFlowPro): paste the BDUSS/STOKEN cookie; session → SSE chat translated to OpenAI chat/completions (history flattened, text only), live model list, 积分 balance and the daily 30-day sign-in (falls back to the 免费领积分 tasks). Logic ported from Agent2Providers providers/kuku.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": { ".": "./opencode2.mjs" },
+  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "README.md"],
+  "keywords": ["opencode", "opencode-plugin", "magpie", "kuku", "库库"],
+  "private": true
+}

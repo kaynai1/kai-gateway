@@ -1,0 +1,130 @@
+{
+  "_comment": "每个渠道指向一个插件目录（magpie-community/plugins 的 packages/<name>）；only 只启用列出的 provider id；options 传给插件",
+  "plugins": [
+    {
+      "dir": "../ref/plugins/packages/zen-free"
+    },
+    {
+      "dir": "../ref/plugins/packages/workbuddy",
+      "only": [
+        "workbuddy"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/loomy"
+    },
+    {
+      "dir": "../ref/plugins/packages/inkstone"
+    },
+    {
+      "dir": "../ref/plugins/packages/qoder",
+      "only": [
+        "qoder-cn",
+        "qoder"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/trae",
+      "only": [
+        "trae-cn",
+        "trae-global"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/zcode"
+    },
+    {
+      "dir": "../ref/plugins/packages/agnes-code",
+      "only": [
+        "agnes-code"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/astudio",
+      "only": [
+        "astudio"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/atomcode",
+      "only": [
+        "atomcode"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/autoclaw",
+      "only": [
+        "autoclaw-cn",
+        "autoclaw"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/codearts",
+      "only": [
+        "codearts",
+        "officeace"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/minimax",
+      "only": [
+        "minimax-code",
+        "minimax-code-global"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/raccoon",
+      "only": [
+        "raccoon"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/tabbit",
+      "only": [
+        "tabbit"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/kiro"
+    },
+    {
+      "dir": "../ref/plugins/packages/antigravity"
+    },
+    {
+      "dir": "../ref/plugins/packages/cline"
+    },
+    {
+      "dir": "../ref/plugins/packages/commandcode"
+    },
+    {
+      "dir": "./plugins/modelscope",
+      "only": [
+        "modelscope"
+      ]
+    },
+    {
+      "dir": "./plugins/doubao-work",
+      "only": [
+        "doubao-work"
+      ]
+    },
+    {
+      "dir": "./plugins/kuku",
+      "only": [
+        "kuku"
+      ]
+    },
+    {
+      "dir": "./plugins/lobsterai",
+      "only": [
+        "lobsterai"
+      ]
+    },
+    {
+      "dir": "./plugins/accio",
+      "only": [
+        "accio"
+      ]
+    }
+  ]
+}
