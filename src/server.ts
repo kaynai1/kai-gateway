@@ -1,7 +1,7 @@
 // 入口：/v1/* 网关，/api/* 后台接口，/cron/checkin 外部唤醒签到，其余为后台页面
 import { roughTokens } from "./convert";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { seedAdmin, webRoutes } from "./admin";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { seedAdmin, VERSION, webRoutes } from "./admin";
 import { db } from "./db";
 import { currentKey, loadPlugins, syncChannels } from "./host";
 import { patchFetch } from "./guard";
@@ -54,13 +54,24 @@ function log(...a: unknown[]) {
   console.log(new Date().toISOString(), "[gw]", ...a);
 }
 
+const sha = (s: string) => createHash("sha256").update(s).digest();
+const same = (a: string, b: string) => timingSafeEqual(sha(a), sha(b));
 function cronOK(req: Request) {
   const t = process.env.GW_CRON_TOKEN;
   if (!t) return false;
+  // 0.7.5：Worker 经明文 http 访问常驻备机 c 时不发口令本身，只发签名「时间戳.HMAC」（5 分钟内有效）
+  const sig = req.headers.get("x-cron-sig");
+  if (sig) {
+    const [ts, mac] = sig.split(".");
+    if (!ts || !mac || Math.abs(Date.now() - Number(ts)) > 300_000) return false;
+    return same(mac, createHmac("sha256", t).update("cron:" + ts).digest("hex"));
+  }
   const got = new URL(req.url).searchParams.get("token") ?? req.headers.get("x-cron-token") ?? "";
-  const h = (s: string) => createHash("sha256").update(s).digest();
-  return timingSafeEqual(h(got), h(t));
+  return same(got, t);
 }
+// 0.7.5：常驻备机 c 的端口直接暴露在公网（明文 http），设了 GW_ACCESS_KEY 就只接受带 x-gw-access 的请求（Worker 会带上），
+// 扫描器等直连请求一律 403，也不会把备机标记成「接过请求」
+const ACCESS = process.env.GW_ACCESS_KEY || "";
 
 // 旧版 settings.json 里的密钥迁移成令牌
 function migrate() {
@@ -77,7 +88,9 @@ startScheduler();
 import("./sync").then((m) => m.startSync()).catch((e) => console.log("[sync]", e?.message ?? e));
 import("./lifecycle").then((m) => m.startLifecycle()).catch((e) => console.log("[life]", e?.message ?? e));
 import("./extras").then((m) => m.trackPluginRev()).catch(() => {});
-import("./plus").then(async (m) => { await m.newProviders(); await m.syncWorker(); await m.syncWake().catch((e) => console.log("[wake]", e?.message ?? e)); }).catch(() => {});
+// 0.7.5：推告警/唤醒配置到 Worker、新平台提醒只由主机做（备机刚装好时数据库是空的，会把 Worker 里的 QQ 配置清掉）
+const PRIMARY = !["b", "c"].includes((process.env.GW_NODE || "a").toLowerCase());
+if (PRIMARY) import("./plus").then(async (m) => { await m.newProviders(); await m.syncWorker(); await m.syncWake().catch((e) => console.log("[wake]", e?.message ?? e)); }).catch(() => {});
 
 // 客户端的 Base URL 五花八门：有的不带 /v1，有的带两次，有的把完整接口地址也填进去。
 // 和 New API 一样尽量都认：/v1/v1/x → /v1/x；带 Key 或 POST 的 /chat/completions、/models 等 → /v1/…
@@ -118,18 +131,22 @@ function withCors(req: Request, r: Response) {
 
 const server = Bun.serve({
   port: PORT,
-  hostname: "0.0.0.0",
+  hostname: process.env.GW_HOST || "0.0.0.0", // 常驻备机 c 只监听 127.0.0.1，经 Cloudflare Tunnel 对外
   idleTimeout: 255,
   async fetch(req, srv) {
     const url = new URL(req.url);
     const p = url.pathname;
+    if (ACCESS && p !== "/healthz" && !same(req.headers.get("x-gw-access") ?? "", ACCESS)) return json({ error: "forbidden" }, 403);
     if (p !== "/healthz") (globalThis as any).__gwTouched = true; // 备机：只有真正接过请求才把数据推回去
     const ip = clientIP(req, srv);
     try {
       if (req.method === "OPTIONS" && (p.startsWith("/v1") || ROOT_API.test(p.replace(/\/+$/, "")))) return new Response(null, { status: 204, headers: corsHeaders(req) });
-      if (p === "/healthz") return json({ ok: true });
+      if (p === "/healthz") return json({ ok: true, ver: VERSION, node: (process.env.GW_NODE || "a").toLowerCase() }); // 0.7.5：带版本和节点，便于确认是哪台在响应
       if (p === "/cron/checkin") {
         if (!cronOK(req)) return json({ error: "forbidden" }, 403);
+        // 0.7.5：备机代签前先确认数据和主机同步（否则 503，Worker 15 秒后重试）
+        const gate = PRIMARY ? null : await (await import("./sync")).syncGate();
+        if (gate) return json({ error: gate, retry: true }, 503);
         return json(onWake("外部唤醒", new URL(req.url).searchParams.get("now") === "1"), 202);
       }
       if (p === "/qqbot/callback" && req.method === "POST") return await qqCallback(req, qqReply);

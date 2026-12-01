@@ -393,9 +393,9 @@ export async function runDaily(trigger: string) {
 }
 
 export function startScheduler() {
-  // 备机不自己定时签到，只在主机冷却时由 Worker 唤醒（/cron/checkin）
+  // 备机（b、常驻备机 c）不自己定时签到/刷新额度/续期令牌，只在主机冷却或连不上时由 Worker 唤醒（/cron/checkin）
   try { loadMarks(); } catch {}
-  if ((process.env.GW_NODE || "").toLowerCase() === "b") return;
+  if (["b", "c"].includes((process.env.GW_NODE || "").toLowerCase())) return;
   const tick = () => {
     refreshUsages().catch(() => {});
     keepSignedInAll().catch(() => {}); // 0.7.4：到期的令牌在后台续期

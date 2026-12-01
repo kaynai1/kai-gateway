@@ -101,7 +101,7 @@ export function restoreBundle(raw: Buffer) {
     else if (name === ".env") mergeEnv(buf.toString());
     else writeFileSync(join(DATA_DIR, name), buf, { mode: 0o600 });
   }
-  setTimeout(() => process.exit(0), 800); // systemd 会自动拉起，启动时换上新库
+  setTimeout(() => process.exit(0), 800); // systemd（a/b）或 app.py 启动器（c）会自动拉起，启动时换上新库
   return { at: j.at, files: Object.keys(j.files).length };
 }
 // .env 只补缺的项，不覆盖本机已有的（例如本机的 GW_DATA、PORT）

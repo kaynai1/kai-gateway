@@ -37,7 +37,7 @@ async function say(title: string, text: string, force = false) {
   if (!force && !lifeOn()) return;
   const q = notifyCfg().channels.qqbot;
   if (!q?.enabled) return;
-  if (isStandby) (title = title.replace("【网关", "【备机"), (text = "（备机）" + text));
+  if (isStandby) (title = title.replace("【网关", `【${nodeLabel}`), (text = `（${nodeLabel}）` + text));
   await sendTo("qqbot", { title, short: title, text }).catch((e) => console.log("[life]", e?.message ?? e));
 }
 

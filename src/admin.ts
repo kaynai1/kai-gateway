@@ -20,7 +20,7 @@ import { chatCompletions, type Token } from "./relay";
 const STATIC = join(import.meta.dir, "..", "public");
 const SESSION_MS = 7 * 24 * 3600 * 1000;
 const STARTED = Date.now();
-export const VERSION = "0.7.4";
+export const VERSION = "0.7.5";
 
 // ---- 管理员 ----
 export async function seedAdmin() {

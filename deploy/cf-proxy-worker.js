@@ -1,7 +1,10 @@
-// Cloudflare Worker（0.7.1）：用你自己的域名访问网关，定时唤醒签到，宕机告警，备用后端切换，备份存储。
+// Cloudflare Worker（0.7.5）：用你自己的域名访问网关，定时唤醒签到，宕机告警，备用后端切换，备份存储。
 // 变量（Worker → 设置 → 变量）：
 //   GW_URL         主后端地址，如 https://8080-xxxx.instabox.tech（末尾不要 /）
-//   GW_URL_2       可选：备机地址。主机被 InstaBox 强制冷却、或连不上（超时 / 502 / 503 / 504 页面）时自动切过去
+//   GW_URL_3       可选：常驻备机 c 地址（一直在线，如 http://主机:端口 或 Cloudflare Tunnel 的 https 主机名）。主机冷却 / 连不上时先切它
+//   GW_C_KEY       可选（密钥类型）：与 c 的 GW_ACCESS_KEY 一致，Worker 访问 c 时放在 x-gw-access 头里
+//   GW_URL_2       可选：备机 b 地址（会休眠）。主机和 c 都不通时再切过去
+//   切换顺序：主机 a → c → b。主机被 InstaBox 强制冷却（KV cool 有效期内）时直接从 c 开始
 //   GW_CRON_TOKEN  与服务器 .env 里的 GW_CRON_TOKEN 一致（密钥类型）
 //   PROBE_MIN      可选：健康探测间隔（分钟，默认 20）。网关后台「定时探测与唤醒」保存后以后台设置为准（存在 KV 的 schedcfg）
 // 绑定：KV 命名空间 BK（存备份、告警配置、宕机状态）
@@ -32,7 +35,23 @@ async function schedCfg(env) {
   return { wakeUTC: Array.isArray(c?.wakeUTC) ? c.wakeUTC : WAKE_UTC, probeMin: probeMin > 0 ? Math.max(5, probeMin) : 0, alert: c ? c.alert !== false : true, life: c ? c.life !== false : true };
 }
 
-const bases = (env) => [env.GW_URL, env.GW_URL_2].filter(Boolean).map((s) => s.replace(/\/+$/, ""));
+const trim = (s) => (s || "").replace(/\/+$/, "");
+// 顺序：主机 a、常驻备机 c、备机 b
+const bases = (env) => [env.GW_URL, env.GW_URL_3, env.GW_URL_2].filter(Boolean).map(trim);
+const isResident = (env, base) => !!env.GW_URL_3 && base === trim(env.GW_URL_3);
+// 发给某台后端的额外请求头：c 带访问密钥；明文 http 的后端不发签到口令本身，改发 5 分钟有效的 HMAC 签名
+async function cronHeaders(env, base) {
+  const h = {};
+  if (isResident(env, base) && env.GW_C_KEY) h["x-gw-access"] = env.GW_C_KEY;
+  if (base.startsWith("https://")) h["x-cron-token"] = env.GW_CRON_TOKEN;
+  else {
+    const ts = String(Date.now());
+    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.GW_CRON_TOKEN), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode("cron:" + ts)));
+    h["x-cron-sig"] = ts + "." + [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return h;
+}
 // 主机在冷却期内：直接走备机（备机可能在休息，多等几次唤醒）
 async function coolNow(env) {
   if (!env.BK) return false;
@@ -41,52 +60,50 @@ async function coolNow(env) {
 }
 async function order(env) {
   const b = bases(env);
-  return b.length > 1 && (await coolNow(env)) ? [b[1]] : b;
+  return b.length > 1 && (await coolNow(env)) ? b.slice(1) : b;
 }
 const sleep = (ms) => new Promise((s) => setTimeout(s, ms));
 // InstaBox 唤醒中 / 网关没起来时返回的是 HTML 页面；网关自己的错误都是 JSON（不能重发，避免重复请求）
-const notApp = (r) => [502, 503, 504].includes(r.status) && !(r.headers.get("content-type") || "").includes("json");
+// 52x / 530：Cloudflare Tunnel 断开或 c 的网关正在重启
+const notApp = (r) => ([502, 503, 504].includes(r.status) || (r.status >= 520 && r.status <= 530)) && !(r.headers.get("content-type") || "").includes("json");
 
 async function proxy(req, env, ctx, u) {
   const h = new Headers(req.headers);
+  h.delete("x-gw-access"); // 只由 Worker 自己加
   h.set("x-gw-public-host", u.host);
   h.delete("host");
   const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.arrayBuffer();
   const init = { method: req.method, headers: h, body, redirect: "manual" };
   let last;
+  const all = bases(env);
   const list = await order(env);
-  const viaStandby = list[0] !== bases(env)[0];
-  for (const [n, base] of list.entries()) {
-    // 第一个后端：最多等 3 次唤醒（每次 5 秒）；第二个：只试一次
-    for (let i = 0; i < (n === 0 ? 4 : 1); i++) {
+  for (const base of list) {
+    const primary = base === all[0];
+    const resident = isResident(env, base);
+    // 主机 / 备机 b（InstaBox，可能在唤醒）：最多 4 次，每次间隔 5 秒；常驻备机 c：2 次，间隔 2 秒
+    const tries = resident ? 2 : 4;
+    let cooled = false;
+    let opt = init;
+    if (resident && env.GW_C_KEY) {
+      const h2 = new Headers(h);
+      h2.set("x-gw-access", env.GW_C_KEY);
+      opt = { ...init, headers: h2 };
+    }
+    for (let i = 0; i < tries; i++) {
       try {
-        const r = await fetch(base + u.pathname + u.search, init);
-        if (n === 0 && !viaStandby && (await cooling(env, r))) {
-          if (!env.GW_URL_2) return coolResp(env);
-          break; // 切到备机
+        const r = await fetch(base + u.pathname + u.search, opt);
+        if (primary && (await cooling(env, r))) {
+          cooled = true;
+          break; // 切到下一台
         }
         if (!notApp(r)) return r;
         last = r;
       } catch (e) {
-        last = new Response(JSON.stringify({ error: { message: "网关连接失败：" + (e?.message || e), type: "gateway_unreachable" } }), { status: 502, headers: { "content-type": "application/json" } });
+        last = new Response(JSON.stringify({ error: { message: (primary ? "网关" : resident ? "常驻备机" : "备机") + "连接失败：" + (e?.message || e), type: "gateway_unreachable" } }), { status: 502, headers: { "content-type": "application/json" } });
       }
-      if (i < 3 && n === 0) await sleep(5000);
+      if (i < tries - 1) await sleep(resident ? 2000 : 5000);
     }
-    if (n === 0 && list.length > 1) {
-      // 主机冷却后 break 到这里，或主机重试完，都改试备机（备机也给唤醒时间）
-      const base2 = list[1];
-      for (let i = 0; i < 4; i++) {
-        try {
-          const r = await fetch(base2 + u.pathname + u.search, init);
-          if (!notApp(r)) return r;
-          last = r;
-        } catch (e) {
-          last = new Response(JSON.stringify({ error: { message: "备机连接失败：" + (e?.message || e), type: "gateway_unreachable" } }), { status: 502, headers: { "content-type": "application/json" } });
-        }
-        if (i < 3) await sleep(5000);
-      }
-      break;
-    }
+    if (cooled && list.length === 1) return coolResp(env);
   }
   ctx.waitUntil(markDown(env, `访问 ${u.pathname} 失败（HTTP ${last?.status}）`));
   return last;
@@ -97,19 +114,20 @@ async function coolResp(env) {
   return new Response(JSON.stringify({ error: { message: `网关正在休息（InstaBox 免费版强制冷却），预计 ${st.until ? hk(st.until) : "稍后"}（北京时间）恢复`, type: "gateway_cooldown" } }), { status: 503, headers: { "content-type": "application/json", "retry-after": String(Math.max(30, Math.round(((st.until || Date.now()) - Date.now()) / 1000))) } });
 }
 
+// 签到唤醒：按 a → c → b 的顺序找一台接 /cron/checkin。只有一台会接到（接到就返回），
+// 备机代签前会先确认数据与主机同步（没同步好返回 503 JSON，这里 15 秒后重试），所以同一天不会重复签到
 async function wake(env) {
-  let base = (await order(env))[0];
-  for (let i = 0; i < 5; i++) {
-    try {
-      const r = await fetch(base + "/cron/checkin", { headers: { "x-cron-token": env.GW_CRON_TOKEN } });
-      if (await cooling(env, r)) {
-        if (!env.GW_URL_2 || base === bases(env)[1]) return;
-        base = bases(env)[1];
-        continue;
-      }
-      if (![502, 503, 409].includes(r.status)) return;
-    } catch {}
-    await sleep(15000);
+  const all = bases(env);
+  for (const base of await order(env)) {
+    const primary = base === all[0];
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await fetch(base + "/cron/checkin", { headers: await cronHeaders(env, base) });
+        if (primary && (await cooling(env, r))) break; // 主机冷却：换下一台
+        if (r.status < 500 && r.status !== 409) return; // 202 已开始 / 200 / 403 等：这一台已处理
+      } catch {}
+      if (i < 4) await sleep(15000);
+    }
   }
 }
 
@@ -125,7 +143,7 @@ async function cooling(env, r) {
   if (!st.until || st.until < Date.now()) {
     await env.BK.put("cool", JSON.stringify({ since: Date.now(), until }));
     const cfg = await schedCfg(env);
-    if (cfg.life) await qq(env, `【网关休息】InstaBox 免费版连续运行太久，被强制冷却\n开始：${hk(Date.now())}\n预计恢复：${hk(until)}\n${env.GW_URL_2 ? "期间自动切到备机，数据已同步" : "期间网关无法访问"}`);
+    if (cfg.life) await qq(env, `【网关休息】InstaBox 免费版连续运行太久，被强制冷却\n开始：${hk(Date.now())}\n预计恢复：${hk(until)}\n${env.GW_URL_3 || env.GW_URL_2 ? "期间自动切到备机，数据已同步" : "期间网关无法访问"}`);
   }
   return true;
 }
@@ -156,7 +174,7 @@ async function markDown(env, why, cfg) {
   const need = !cfg.probeMin || cfg.probeMin >= 15 ? 1 : 2;
   if (cfg.alert && st.fails >= need && (!st.alerted || now - st.alerted > 6 * 3600_000)) {
     st.alerted = now;
-    await qq(env, `【网关告警】网关无法访问\n开始时间：${hk(st.down_since)}\n原因：${why}${env.GW_URL_2 ? "\n已自动切到备用后端" : "\n还没有配置备用后端"}`);
+    await qq(env, `【网关告警】网关无法访问\n开始时间：${hk(st.down_since)}\n原因：${why}${env.GW_URL_3 || env.GW_URL_2 ? "\n已自动切到备用后端" : "\n还没有配置备用后端"}`);
   }
   await env.BK.put("health", JSON.stringify(st));
 }
@@ -223,7 +241,7 @@ async function internal(req, env, u) {
   if (u.pathname === "/__gw/live") {
     if (req.method === "PUT") {
       const buf = await req.arrayBuffer();
-      const meta = { node: u.searchParams.get("node") === "b" ? "b" : "a", at: Number(u.searchParams.get("at")) || Date.now(), hash: u.searchParams.get("hash") || "", size: buf.byteLength };
+      const meta = { node: ["b", "c"].includes(u.searchParams.get("node")) ? u.searchParams.get("node") : "a", at: Number(u.searchParams.get("at")) || Date.now(), hash: u.searchParams.get("hash") || "", size: buf.byteLength };
       const cur = (await env.BK.getWithMetadata("live", "stream"));
       if (cur?.metadata?.at && cur.metadata.at > meta.at) return j({ error: "stale", have: cur.metadata }, 409);
       await env.BK.put("live", buf, { metadata: meta });

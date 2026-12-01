@@ -1,11 +1,12 @@
 // 0.7.1 备机自动跟随主机的代码：主机启动时若 KV 里的代码版本不同，就打包上传；
-// 备机启动/醒来时比对，不同就下载解压、把插件库切到主机同一提交，然后重启。
+// 备机启动/醒来时比对（0.7.5 常驻备机 c 每 5 分钟比对一次），不同就下载解压、把插件库切到主机同一提交，然后退出进程，
+// 由 systemd（b）或 app.py 启动器（c）重新拉起。
 import { $ } from "bun";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "./admin";
 import { worker } from "./plus";
-import { isStandby } from "./sync";
+import { isResident, isStandby } from "./sync";
 
 const ROOT = join(import.meta.dir, ".."); // gateway/
 const PLUG = join(ROOT, "..", "ref", "plugins");
@@ -51,6 +52,14 @@ export async function followCode(): Promise<boolean> {
       const tmp = join(ROOT, "..", ".code-update");
       mkdirSync(tmp, { recursive: true });
       writeFileSync(join(tmp, "code.tgz"), buf);
+      // 0.7.5：常驻备机 c 不能换成不认识 GW_NODE=c 的旧代码（旧代码会把 c 当成主机：定时签到、推空数据、覆盖 Worker 配置）
+      if (isResident) {
+        const s = await $`tar xzf ${join(tmp, "code.tgz")} -O src/sync.ts`.quiet().nothrow().text();
+        if (!s.includes("isResident")) {
+          console.log(`[code] 主机发布的 v${meta.ver} 不支持常驻备机 c，暂不跟随（等主机升级到 0.7.5 以上）`);
+          return false;
+        }
+      }
       // 先备份当前代码，再覆盖
       await $`tar czf ${join(tmp, `before-${VERSION}.tgz`)} -C ${ROOT} src public plugins plugins.json`.quiet().nothrow();
       await $`tar xzf ${join(tmp, "code.tgz")} -C ${ROOT}`.quiet();
