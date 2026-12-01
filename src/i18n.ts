@@ -28,6 +28,10 @@ export const PROVIDER_ZH: Record<string, { name: string; vendor: string; color: 
   raccoon: { name: "商汤小浣熊", vendor: "商汤科技", color: "#ca8a04", site: "https://xiaohuanxiong.com", tip: "浏览器登录后把回调地址或 Token 粘贴回来（不是短信验证码）。" },
   "doubao-work": { name: "豆包工作", vendor: "字节跳动 豆包", color: "#4f46e5", site: "https://www.doubao.com", tip: "服务器上用「粘贴豆包网页 Cookie」：电脑浏览器登录 www.doubao.com，F12 → Network，复制任一请求的整段 cookie（含 sessionid），再复制一条 /alice/… 请求的完整网址（带 device_id）一起贴进来。Cookie 失效后需重新粘贴。签到 = 每日签到奖励 + 已完成任务的奖励。" },
   modelscope: { name: "ModelScope 魔搭", vendor: "阿里 魔搭社区", color: "#624aff", site: "https://modelscope.cn", tip: "登录 modelscope.cn，打开「账号设置 → 访问令牌」（modelscope.cn/my/myaccesstoken）复制 ms- 开头的令牌粘贴进来；令牌长期有效，账号需完成邮箱验证才能调用推理。签到 = 每天替账号访问一次登录信息领当日魔粒。" },
+  quwork: { name: "QuWork", vendor: "人人租 QurWork", color: "#0ea5e9", site: "https://llm.rrzu.com", tip: "在 QuWork 客户端登录后，粘贴凭证 JSON（含 accessToken 和 llmToken）；只填 llmToken 也能对话，但不能查积分、续期和领每日奖励。" },
+  joycode: { name: "JoyCode", vendor: "京东", color: "#e11d48", site: "", tip: "粘贴 JoyCode ptKey，或用京东账号浏览器登录。" },
+  "mimo-app": { name: "MiMo", vendor: "小米", color: "#f97316", site: "", tip: "小米账号登录。" },
+  "sensenova-token-plan": { name: "SenseNova 日日新", vendor: "商汤科技", color: "#7c3aed", site: "", tip: "账号密码登录可显示额度；只填 API Key 不显示额度。" },
   tabbit: { name: "Tabbit", vendor: "Tabbit", color: "#0891b2", site: "https://web.tabbit.com", tip: "登录 web.tabbit.com 后，从浏览器 Cookie 里复制 token 粘贴进来。" },
 };
 
@@ -57,6 +61,7 @@ const RULES: [RegExp, string][] = [
   [/API key$/i, "API Key 登录"],
   [/^短信验证码登录/, "手机短信验证码登录"],
   [/^AtomGit Sign-in \(browser\)/i, "AtomGit 浏览器登录"],
+  [/^粘贴 QuWork 凭证/, "粘贴 QuWork 凭证（JSON 或 llmToken）"],
   [/^Paste Tabbit token/i, "粘贴 Tabbit token（浏览器 Cookie 里的 token）"],
   [/^MiniMax Code \(Global\) account/i, "MiniMax 国际版账号（设备码登录）"],
   [/^MiniMax Code account/i, "MiniMax 账号（设备码登录）"],

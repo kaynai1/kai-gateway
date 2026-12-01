@@ -97,6 +97,169 @@
       "dir": "../ref/plugins/packages/commandcode"
     },
     {
+      "dir": "../ref/plugins/packages/agnes",
+      "only": [
+        "agnes"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/bailucode",
+      "only": [
+        "bailucode"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/catpaw",
+      "only": [
+        "catpaw"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/cloudflare-workers-ai",
+      "only": [
+        "cloudflare-workers-ai"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/copilot",
+      "only": [
+        "github-copilot"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/cursor",
+      "only": [
+        "cursor"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/devin",
+      "only": [
+        "devin"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/factory",
+      "only": [
+        "factory"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/gemini-decision",
+      "only": [
+        "gemini-decision"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/grok",
+      "only": [
+        "grok"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/gumloop",
+      "only": [
+        "gumloop"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/joycode",
+      "only": [
+        "joycode"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/magnific-api",
+      "only": [
+        "magnific"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/mclaw",
+      "only": [
+        "mclaw"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/mimo",
+      "only": [
+        "mimo-app"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/minimax-design-auth",
+      "only": [
+        "minimax-design",
+        "minimax-design-global"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/mobook",
+      "only": [
+        "mobook"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/nous",
+      "only": [
+        "nous-portal"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/openai-decisions",
+      "only": [
+        "openai-decisions"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/opendesign",
+      "only": [
+        "opendesign"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/orcaterm",
+      "only": [
+        "orcaterm"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/river",
+      "only": [
+        "river"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/sap-aicore",
+      "only": [
+        "sap-aicore"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/sensenova",
+      "only": [
+        "sensenova-token-plan"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/v0",
+      "only": [
+        "v0"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/warp",
+      "only": [
+        "warp"
+      ]
+    },
+    {
+      "dir": "../ref/plugins/packages/zed",
+      "only": [
+        "zed"
+      ]
+    },
+    {
       "dir": "./plugins/modelscope",
       "only": [
         "modelscope"
@@ -124,6 +287,12 @@
       "dir": "./plugins/accio",
       "only": [
         "accio"
+      ]
+    },
+    {
+      "dir": "./plugins/quwork",
+      "only": [
+        "quwork"
       ]
     }
   ]

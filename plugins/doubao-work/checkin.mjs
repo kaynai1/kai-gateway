@@ -1,12 +1,14 @@
 // 每日签到 / 奖励领取：移植自 Agent2Providers doubaowork/{checkin,checkin_state,rewards}.rs。
-// 规则照搬：每日签到只提交一次；领取回执不是到账证明，最终以官方 checked_in_today 为准；
-// 待确认记录先于写请求落盘，重试 / 重启后只回查同一任务，不重复提交。
+// 规则照搬：每日签到走 landing/checkin（任务领奖接口不能推进每日签到状态），同一签到只提交一次；
+// 领取回执不是到账证明，最终以官方 checked_in_today 为准；待确认记录先于写请求落盘，重试 / 重启后只回查同一任务。
 import fs from "node:fs"
 import path from "node:path"
 import { DoubaoError, beijingDay, fnum, number, post, send, jsonResponse, text, upstreamError } from "./api.mjs"
 
 const V3_GROUP = "pc_incentive_task_mvp_v3"
-const CLAIM_PATH = "/alice/ug/campaign/item/reward/claim/"
+const CLAIM_PATH = "/alice/ug/campaign/item/reward/claim/" // 额外奖励（里程碑 / 任务）
+const CHECKIN_PATH = "/alice/ug/campaign/landing/checkin" // 每日签到
+const SYSTEM_ERROR = 710010702
 const CONFIRM_BUDGET_MS = 18000
 const RETRY_GAP_MS = 10 * 60 * 1000
 const CONFIRM_WINDOW_MS = 30 * 60 * 1000
@@ -26,8 +28,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // ---- rewards.rs ------------------------------------------------------------
 
 export async function detail(c) {
-  const launch = await post(c, "/alice/user/launch", {})
-  const group = text(launch?.data?.ug_campaign_info, "campaign_group_code")
+  // 新版按 basic/core/im 分域下发启动配置，活动入口在 basic 域；旧接口兜底
+  let launch
+  try {
+    launch = await post(c, "/alice/basic/launch", {})
+  } catch (e) {
+    if (e?.status !== 404 && e?.status !== 405) throw e
+    launch = await post(c, "/alice/user/launch", {})
+  }
+  const ld = launch?.data
+  if (!ld || typeof ld !== "object" || Array.isArray(ld)) throw new DoubaoError(502, "豆包工作未返回有效的活动配置，请稍后重新查询")
+  const group = text(ld.ug_campaign_info, "campaign_group_code")
   if (!group) return null
   return { group, value: await campaignDetail(c, group) }
 }
@@ -53,8 +64,8 @@ export function tasks(value, group) {
         if (!item) continue
         const g = text(row, "campaign_group_code") ?? group
         const dc = row?.daily_checkin
-        const daily = typeof dc?.checked_in_today === "boolean"
-        const checked = dc?.checked_in_today === true
+        const daily = typeof dc?.checked_in_today === "boolean" || row?.task_kind === "daily_signin"
+        const checked = typeof dc?.checked_in_today === "boolean" ? dc.checked_in_today : undefined // undefined = 状态未知
         const state = number(row?.task_status) ?? 0
         const direct = number(row?.reward_mode) === 2 || key === "milestones"
         const body = direct
@@ -171,6 +182,7 @@ export class Ledger {
     const a = s.pending
     if (a) {
       if (
+        !["item_reward", "landing_checkin", undefined].includes(a.endpoint) ||
         !String(a.group ?? "").trim() ||
         !String(a.item ?? "").trim() ||
         !(a.submittedAt > 0) ||
@@ -245,6 +257,23 @@ function waiting(attempt) {
   }
 }
 
+function findPending(value, attempt) {
+  const t = tasks(value, attempt.group).find((t) => t.daily && t.checked !== undefined && t.key === attempt.item && t.group === attempt.group)
+  if (!t) throw new DoubaoError(502, "豆包工作回查未返回原签到任务，尚未确认到账；再次点击只查询结果")
+  return t
+}
+// landing/checkin 回执：biz_error 非 0 即失败；idempotent=true 视为已受理；否则看 checked_in
+function checkinReceipt(value) {
+  const data = value?.data
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new DoubaoError(502, "豆包工作未返回签到回执")
+  const be = data.biz_error
+  if (be !== undefined && be !== null && number(be?.code) !== 0) throw upstreamError(200, be)
+  if (data.idempotent === true) return
+  if (data.checked_in === true) return
+  if (data.checked_in === false) throw new DoubaoError(502, "豆包工作未完成签到，稍后查询官方状态")
+  throw new DoubaoError(502, "豆包工作签到回执缺少完成标记，稍后查询官方状态")
+}
+
 async function reconcile(c, ledger, submittedNow) {
   const attempt = ledger.pending
   if (!attempt) throw new DoubaoError(500, "豆包工作缺少待确认任务，未提交领取")
@@ -259,23 +288,39 @@ async function reconcile(c, ledger, submittedNow) {
       new Promise((_, no) => (timer = setTimeout(() => no(new DoubaoError(504, "豆包工作签到结果查询超时；领取记录已保留，再次点击只查询结果")), Math.max(0, left)))),
     ]).finally(() => clearTimeout(timer))
     ensureDay(ledger.day)
-    const after = tasks(value, attempt.group).find((t) => t.daily && t.key === attempt.item && t.group === attempt.group)
-    if (!after) throw new DoubaoError(502, "豆包工作回查未返回原签到任务，尚未确认到账；再次点击只查询结果")
-    if (after.checked) {
-      const r = completed(after, submittedNow, attempt.points)
+    const after = findPending(value, attempt)
+    if (after.checked === true) {
+      const r = completed(after, submittedNow && !attempt.replayed, attempt.points)
       ledger.clear()
       return r
     }
     if (retryAt(attempt) === null) break
+  }
+  if (attempt.upstreamFailure === SYSTEM_ERROR) {
+    ledger.clear()
+    throw new DoubaoError(502, `豆包官方签到服务返回系统错误（${SYSTEM_ERROR}），回查确认今日仍未签到；请稍后重试或在官方客户端查看`, { upstreamCode: SYSTEM_ERROR })
   }
   return waiting(attempt)
 }
 
 async function execute(c, ledger) {
   if (ledger.pending) {
-    ledger.pending.rounds = (ledger.pending.rounds ?? 0) + 1
+    if (ledger.pending.endpoint === "landing_checkin") {
+      ledger.pending.rounds = (ledger.pending.rounds ?? 0) + 1
+      ledger.save()
+      return reconcile(c, ledger, false)
+    }
+    // 旧版记录只提交过任务领奖：官方已签就结束；明确未签才改走签到入口
+    const value = await campaignDetail(c, ledger.pending.group)
+    ensureDay(ledger.day)
+    const t = findPending(value, ledger.pending)
+    if (t.checked === true) {
+      const r = completed(t, false)
+      ledger.clear()
+      return r
+    }
+    ledger.pending = null
     ledger.save()
-    return reconcile(c, ledger, false)
   }
   const d = await detail(c)
   if (!d) return { outcome: "inactive", message: "当前账号未下发豆包工作签到活动，无需反复领取" }
@@ -285,27 +330,38 @@ async function execute(c, ledger) {
   if (!task) return { outcome: "inactive", message: "当前活动未提供每日签到任务" }
   ensureDay(ledger.day)
   // 每日任务有明确的布尔标记，不能用 task_status=3 覆盖 checked_in_today=false
-  if (task.checked) return completed(task, false)
-  if (!task.body) return { outcome: "inactive", message: "今日签到任务尚未满足领取条件" }
+  if (task.checked === true) return completed(task, false)
+  if (task.checked !== false) throw new DoubaoError(502, "豆包工作每日签到状态未知，未提交领取")
   ensureDay(ledger.day)
-  ledger.pending = { group: task.group, item: task.key, submittedAt: Date.now(), rounds: 1, points: task.points ?? null }
+  ledger.pending = { group: task.group, item: task.key, endpoint: "landing_checkin", submittedAt: Date.now(), rounds: 1, points: task.points ?? null, replayed: false }
   // 保存失败就不发写请求，防止重启或并发丢掉重复提交保护
   ledger.save()
   ensureDay(ledger.day)
   let response, error
   try {
-    response = await jsonResponse(await send(c, CLAIM_PATH, task.body), true)
-    receipt(response)
+    response = await jsonResponse(await send(c, CHECKIN_PATH, { scene: task.group }), true)
+    checkinReceipt(response)
   } catch (e) {
     error = e
   }
-  if (error && !confirming(error)) {
-    // 明确拒绝可重试；断网、超时、损坏回执都不能证明写请求没生效
-    if (rejected(error)) ledger.clear()
-    throw error
+  if (error) {
+    if (error.upstreamCode === SYSTEM_ERROR) {
+      ledger.pending.upstreamFailure = SYSTEM_ERROR
+      ledger.save()
+      return reconcile(c, ledger, false)
+    }
+    if (!confirming(error)) {
+      // 明确拒绝可重试；断网、超时、损坏回执都不能证明写请求没生效
+      if (rejected(error)) ledger.clear()
+      throw error
+    }
   }
-  const pts = fnum(response?.data?.reward_amount)
-  if (pts !== undefined && ledger.pending) ledger.pending.points = pts
+  if (response && ledger.pending) {
+    ledger.pending.replayed = response?.data?.idempotent === true
+    const pts = fnum(response?.data?.reward_amount)
+    if (pts !== undefined) ledger.pending.points = pts
+    ledger.save()
+  }
   return reconcile(c, ledger, true)
 }
 

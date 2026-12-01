@@ -3,15 +3,19 @@
 // - 活跃上报：每天上报 5 次对话活跃，点亮连登；之后领礼包/补偿、昨天漏签用补签卡、
 //   达到 7/14/28 天档位自动兑换、有抽奖次数就抽
 // - 猫猫旅行：没有猫先领养（+300，需对话满 5 次），到站就领奖，空闲就出发（每天一次）
+// - 活动任务（0.7.3，wbgrowth.ts）：已完成未领的直接领；expert_use_* 真实专家对话、skill_share 真实分享渠道
 // 只做国内版 WorkBuddy（provider = workbuddy）。每项每天一次，失败下次唤醒再试。
+// 账号设置里勾「不参与成长任务」（channels.skip_tasks）时只做令牌保活。
 import { allChannels, db } from "./db";
 import { invalidateAccount } from "./host";
 import { authFile, type AuthInfo } from "./store";
 import { beijingDay } from "./scheduler";
+import { runGrowth } from "./wbgrowth";
 
 const BASE = process.env.GW_WB_BASE || "https://copilot.tencent.com";
 const ALT_BASE = "https://www.codebuddy.cn";
-const APP = "5.9.3";
+// 与官方桌面端对齐的单段 UA（workbuddy-manager v2.12.0 #497）
+const APP = "5.11.3";
 const TRAVEL_LOCATION = 4;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,7 +34,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_at ON tasks(at);
 `);
 
-export const TASK_ZH: Record<string, string> = { keepalive: "令牌保活", activity: "活跃上报", travel: "猫猫旅行" };
+export const TASK_ZH: Record<string, string> = { keepalive: "令牌保活", activity: "活跃上报", travel: "猫猫旅行", growth: "活动任务" };
 
 class WBErr extends Error {
   constructor(msg: string, public status = 0, public code = 0) {
@@ -48,6 +52,7 @@ function headers(a: any): Record<string, string> {
     "X-CodeBuddy-Request": "1",
     "X-Product": "SaaS",
     "X-IDE-Type": "WorkBuddy",
+    "X-IDE-Version": APP,
     "X-Domain": a.domain || new URL(BASE).host,
   };
   if (a.uid) h["X-User-Id"] = String(a.uid);
@@ -124,13 +129,19 @@ async function ensure(key: string, daily: boolean, log: (kind: string, outcome: 
   const a = stored(key);
   if (!a || a.type !== "oauth" || !a.access) throw new WBError("该账号不是网页登录（API Key 账号没有成长任务）");
   const stale = !!a.expires && Date.now() >= a.expires - 60_000;
-  const soon = !!a.expires && a.expires - Date.now() < 3 * 86400_000;
-  const refreshedToday = a.refreshedAt && beijingDay(new Date(a.refreshedAt)) === beijingDay();
+  // 保活节流（workbuddy-manager v2.12.0）：只刷 72 小时内到期的；每个账号至少 14 天刷一次；
+  // 没有到期时间的按 24 小时节流。避免每天全量刷新触发上游 429。
+  const since = a.refreshedAt ? Date.now() - a.refreshedAt : Infinity;
+  const soon = a.expires ? a.expires - Date.now() < 72 * 3600_000 || since > 14 * 86400_000 : since > 24 * 3600_000;
   if (!a.refresh) {
     if (daily) log("keepalive", "skip", "没有 refresh token，无法保活");
     return a;
   }
-  if (stale || (daily && (soon || !refreshedToday))) {
+  if (!stale && daily && !soon) {
+    log("keepalive", "ok", a.expires ? `令牌有效至 ${new Date(a.expires + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ")}，暂不需要刷新` : "24 小时内刷新过");
+    return a;
+  }
+  if (stale || (daily && soon)) {
     try {
       const n = await refresh(key, a);
       if (daily) log("keepalive", "ok", n.expires ? `新令牌有效至 ${new Date(n.expires + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ")}` : "已续期");
@@ -294,12 +305,19 @@ export async function runWbTasks(force: boolean, trigger = "定时", only?: stri
         rec("keepalive", "failed", e?.message ?? String(e));
         continue;
       }
+      // 账号级「不参与成长任务」：只保活，其余全部跳过
+      if (c.skip_tasks) continue;
       for (const [kind, fn] of [
         ["activity", async (x: any, out: string[]) => ({ credit: await activity(x, out), outcome: "ok" })],
         ["travel", travel],
+        ["growth", async (x: any, out: string[]) => {
+          const r = await runGrowth({ uid: String(x.uid ?? ""), nick: String(x.name ?? x.nickname ?? ""), token: x.access, domain: x.domain || new URL(BASE).host, enterpriseId: typeof x.enterpriseId === "string" ? x.enterpriseId.trim() : "" }, out);
+          return { credit: r.credit, outcome: r.failed ? "failed" : r.acted ? "ok" : "skip" };
+        }],
       ] as const) {
-        if (!force && doneToday(c.key, kind) && kind === "activity") continue;
-        if (!force && triedRecently(c.key, kind, kind === "travel" ? 2 * 3600_000 : 30 * 60_000)) continue;
+        if (!force && doneToday(c.key, kind) && (kind === "activity" || kind === "growth")) continue;
+        if (!force && kind === "growth" && db.query("SELECT 1 FROM tasks WHERE channel = ? AND kind = 'growth' AND day = ? AND outcome = 'skip' LIMIT 1").get(c.key, beijingDay())) continue;
+        if (!force && triedRecently(c.key, kind, kind === "travel" || kind === "growth" ? 2 * 3600_000 : 30 * 60_000)) continue;
         const out: string[] = [];
         try {
           const r = await (fn as any)(a, out);

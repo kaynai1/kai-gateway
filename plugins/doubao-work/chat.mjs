@@ -1,7 +1,7 @@
 // HTTP 对话：移植自 Agent2Providers doubaowork/{catalog,prompt,stream,chat}.rs（只做文本，不传图片）。
 // 不需要桌面客户端：直接用 Cookie 调 www.doubao.com/chat/completion（SSE）。
 import { createHash, randomUUID } from "node:crypto"
-import { DoubaoError, encode, identifier, number, post, send, upstreamError } from "./api.mjs"
+import { DoubaoError, encode, identifier, number, post, restriction, send, upstreamError } from "./api.mjs"
 
 const TTL_MS = 5 * 60 * 1000
 const MAX_OUTPUT = 16 * 1024 * 1024
@@ -30,7 +30,13 @@ function modelRow(row, mode) {
   const modeName = mode && typeof mode.name === "string" && mode.name.trim() ? mode.name : undefined
   let deepThink = number(row?.menu_type) ?? number(row?.item_id) ?? (/^\d+$/.test(id) ? Number(id) : 0)
   if (modeId === "2" && deepThink === 4) deepThink = 3
-  return { id, name, extra, agentMode, modeId, modeName, deepThink }
+  // 官方目录给出的思考档位（reasoning_effort_config）与模式默认会话类型
+  const rc = row?.reasoning_effort_config
+  const reasoningLevels = (Array.isArray(rc?.option_list) ? rc.option_list : []).map((o) => number(o?.level)).filter((l) => l !== undefined && l >= 1 && l <= 65535)
+  let reasoningDefault = number(rc?.default_level)
+  if (!reasoningLevels.includes(reasoningDefault)) reasoningDefault = undefined
+  const conversationMode = mode ? identifier(mode.default_conversation_mode) : undefined
+  return { id, name, extra, agentMode, modeId, modeName, deepThink, reasoningLevels, reasoningDefault, conversationMode }
 }
 
 function modePermits(row, mode) {
@@ -49,8 +55,15 @@ export function directory(value) {
   const insert = (m) => {
     const vs = contexts.get(m.id) ?? []
     const i = vs.findIndex((p) => p.modeId === m.modeId && p.agentMode === m.agentMode)
-    if (i >= 0) vs[i] = m
-    else vs.push(m)
+    if (i >= 0) {
+      const prev = vs[i]
+      if (!m.reasoningLevels.length) {
+        m.reasoningLevels = prev.reasoningLevels
+        m.reasoningDefault = prev.reasoningDefault
+      }
+      if (m.conversationMode === undefined) m.conversationMode = prev.conversationMode
+      vs[i] = m
+    } else vs.push(m)
     contexts.set(m.id, vs)
   }
   const arr = (v) => (Array.isArray(v) ? v : [])
@@ -70,6 +83,7 @@ export function directory(value) {
       const mode =
         find(identifier(row?.default_mode)) ??
         find(identifier(v2?.default_select_mode_map?.new_chat?.mode_id)) ??
+        find(identifier(v2?.default_select_mode_map?.office?.mode_id)) ??
         modes.find((mo) => number(mo?.agent_mode) === 2 && modePermits(row, mo)) ??
         modes.find((mo) => modePermits(row, mo))
       if (modes.length && !mode) continue
@@ -102,7 +116,7 @@ export function directory(value) {
 const catalogs = new Map() // account key -> {at, fp, bot, models}
 
 export async function catalog(c, account, { force = false } = {}) {
-  const fp = createHash("sha256").update(c.cookieHeader).digest("hex")
+  const fp = createHash("sha256").update(`doubaowork-catalog-v2\0${c.cookieHeader}`).digest("hex")
   const cur = catalogs.get(account)
   if (!force && cur && cur.fp === fp && Date.now() - cur.at < TTL_MS) return cur
   const launch = await post(c, "/alice/user/launch", {})
@@ -219,6 +233,8 @@ const textBlock = (text) => ({
 })
 
 export function payload(bot, model, prompt, body) {
+  const deepThink = model.agentMode !== 0 && String(model.id).startsWith("person-") && model.deepThink === 0 ? 10001 : model.deepThink
+  const levels = model.reasoningLevels ?? []
   const id = randomUUID()
   const now = Date.now()
   const digits = randomUUID()
@@ -234,7 +250,7 @@ export function payload(bot, model, prompt, body) {
       create_time_ms: now,
       need_create_conversation: true,
       conversation_init_option: { need_ack_conversation: true },
-      need_deep_think: model.deepThink,
+      need_deep_think: deepThink,
       is_audio: false,
       answer_with_suggest: false,
       tts_switch: false,
@@ -247,16 +263,17 @@ export function payload(bot, model, prompt, body) {
       message_storage_type: 0,
     },
     user_context: [],
-    ext: { use_deep_think: String(model.deepThink), sub_conv_firstmet_type: "1", commerce_credit_config_enable: "0" },
+    ext: { use_deep_think: String(deepThink), sub_conv_firstmet_type: "1", commerce_credit_config_enable: "0" },
   }
   if (model.agentMode !== 0 || model.modeId !== undefined) {
-    const map = { low: 3, medium: 4, high: 5, xhigh: 6, max: 7 }
+    const map = { low: 3, medium: levels.includes(8) && !levels.includes(4) ? 8 : 4, high: 5, xhigh: 6, max: 7 }
     const re = body?.reasoning_effort
-    let effort
+    let effort = model.reasoningDefault
     if (re != null) {
       effort = map[re]
       if (effort === undefined) throw unsupported("豆包工作不支持该思考档位")
     }
+    if (effort !== undefined && levels.length && !levels.includes(effort)) throw unsupported("此豆包模型的官方目录不支持所选思考档位")
     const task = {
       action: 0,
       thread_local_message_id: [id],
@@ -270,6 +287,7 @@ export function payload(bot, model, prompt, body) {
     result.option.agent_mode = model.agentMode
     result.option.model_config = { model_item_key: model.id, model_extra_params: model.extra }
     result.option.aggregate_params = { mode_id: model.modeId ?? "3", model_item_key: model.id, agent_mode: String(model.agentMode) }
+    if (model.conversationMode !== undefined) result.option.aggregate_params.conversation_mode = model.conversationMode
     if (typeof model.extra?.provider_id === "string") result.option.aggregate_params.provider_id = model.extra.provider_id
     if (effort !== undefined) {
       result.option.model_config.reasoning_effort = effort
@@ -282,6 +300,7 @@ export function payload(bot, model, prompt, body) {
       result.ext.is_finish = "1"
     }
   } else if (body?.reasoning_effort != null) throw unsupported("此豆包模式没有思考档位选择器")
+  result.ext.conversation_init_option = JSON.stringify(result.option.conversation_init_option)
   return result
 }
 
@@ -295,11 +314,24 @@ export class Decoder {
     this.blocks = new Map()
     this.done = false
     this.received = 0
+    this.restriction = undefined // 本轮官方商业限制（订阅专属 / 模型受限）
+    this.activeBlock = undefined
+    this.chunkChannel = new Set()
   }
   #blocks(list, append) {
     const out = []
     for (const b of Array.isArray(list) ? list : []) {
       const kind = number(b?.block_type)
+      if (kind === 10040) {
+        // 思考块：整块算推理内容
+        const id = identifier(b?.block_id) ?? "default"
+        this.reasoningBlocks.add(id)
+        if (append) this.activeBlock = id
+        const tk = b?.content?.thinking_block
+        const t = typeof tk?.text === "string" ? tk.text : typeof tk?.content === "string" ? tk.content : undefined
+        if (t !== undefined) out.push(...this.#blocks([{ block_id: id, block_type: 10000, content: { text_block: { text: t } } }], append))
+        continue
+      }
       if (kind !== 10000) continue
       const tb = b?.content?.text_block
       const t = tb?.text
@@ -312,7 +344,9 @@ export class Decoder {
         else if (icons.some((k) => tb && k in tb)) this.reasoningBlocks.delete(id)
       }
       const reasoning = tagged || (id && this.reasoningBlocks.has(id))
-      const key = `${reasoning ? "reasoning" : "text"}:${id ?? "default"}`
+      const bid = id ?? "default"
+      if (append) this.activeBlock = bid
+      const key = `${reasoning ? "reasoning" : "text"}:${bid}`
       const prior = this.blocks.get(key) ?? ""
       let delta
       if (append) {
@@ -355,21 +389,44 @@ export class Decoder {
       (number(v?.error_code) !== undefined && number(v.error_code) !== 0)
     )
       throw upstreamError(200, v)
+    for (const ext of [v?.ext, v?.message?.ext, v?.content?.ext]) {
+      const r = ext ? restriction(ext) : undefined
+      if (r && !this.restriction) this.restriction = r
+    }
+    for (const p of Array.isArray(v?.patch_op) ? v.patch_op : []) {
+      if (number(p?.patch_object) !== 50) continue
+      const r = restriction(p?.patch_value?.ext)
+      if (r && !this.restriction) this.restriction = r
+    }
     if (this.done) return []
     switch (event) {
       case "SSE_REPLY_END":
-        this.done = true
+        // 只有 end_type=3 才是整轮结束；其他 end_type 是阶段结束
+        if (number(v?.end_type) === 3) this.done = true
+        this.sawEnd = true
         return []
       case "STREAM_MSG_NOTIFY":
         return this.#blocks(v?.content?.content_block, true)
-      case "CHUNK_DELTA":
-        return typeof v?.text === "string" ? this.#blocks([{ block_id: "delta", block_type: 10000, content: { text_block: { text: v.text } } }], true) : []
+      case "CHUNK_DELTA": {
+        if (typeof v?.text !== "string") return []
+        const id = identifier(v?.block_id) ?? this.activeBlock
+        if (!id) throw new DoubaoError(502, "豆包工作紧凑文本增量缺少已确认的所属内容块")
+        if (this.chunkChannel.has(id)) return [] // 同一块已经由 STREAM_CHUNK 下发，避免重复
+        return this.#blocks([{ block_id: id, block_type: 10000, content: { text_block: { text: v.text } } }], true)
+      }
+      case "ASYNC_CHUNK_SNAPSHOT":
+        return this.#blocks(v?.message?.content_block, false)
       case "FULL_MSG_NOTIFY":
         return number(v?.message?.user_type) === 2 ? this.#blocks(v?.message?.content_block, false) : []
       case "STREAM_CHUNK": {
         const out = []
         for (const p of Array.isArray(v?.patch_op) ? v.patch_op : []) {
           if (number(p?.patch_object) !== 1) continue
+          for (const b of Array.isArray(p?.patch_value?.content_block) ? p.patch_value.content_block : []) {
+            const t = b?.content?.text_block?.text ?? b?.content?.thinking_block?.text ?? b?.content?.thinking_block?.content
+            const bid = identifier(b?.block_id)
+            if (typeof t === "string" && t && bid) this.chunkChannel.add(bid)
+          }
           out.push(...this.#blocks(p?.patch_value?.content_block, number(p?.patch_type) === 1))
         }
         return out
@@ -381,10 +438,10 @@ export class Decoder {
 }
 
 // SSE 帧解析 -> 产出 delta
-export async function* deltas(res, { idleMs = 180000 } = {}) {
+export async function* deltas(res, { idleMs = 180000, decoder } = {}) {
   const reader = res.body.getReader()
   const dec = new TextDecoder()
-  const d = new Decoder()
+  const d = decoder ?? new Decoder()
   let buf = ""
   try {
     for (;;) {
@@ -416,6 +473,8 @@ export async function* deltas(res, { idleMs = 180000 } = {}) {
         if (d.done) return d
       }
       if (buf.length > MAX_EVENT) throw new DoubaoError(502, "豆包工作流式事件过大")
+      // 兜底：上游没发 end_type=3 但已有 SSE_REPLY_END 且连接正常关闭，按结束处理
+      if (r.done && d.sawEnd) return d
       if (r.done) throw new DoubaoError(502, "豆包工作响应在 SSE_REPLY_END 之前中断")
     }
   } finally {
@@ -428,7 +487,7 @@ export async function* deltas(res, { idleMs = 180000 } = {}) {
 const jsonRes = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
 export const errorRes = (e) =>
   jsonRes(e?.status && e.status >= 400 ? e.status : 502, {
-    error: { message: e?.message ?? String(e), type: e?.code ?? "doubao_error", code: e?.upstreamCode ?? e?.code ?? null },
+    error: { message: e?.message ?? String(e), type: e?.code ?? "doubao_error", code: e?.code ?? null, status: e?.status ?? 502, upstream_code: e?.upstreamCode ?? null },
   })
 const est = (s) => Math.ceil(String(s ?? "").length / 3)
 
@@ -459,13 +518,15 @@ export async function completions(c, account, body, signal) {
     `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`
 
   // 有工具时要读完整段才能判断是不是工具调用；不流式时同样读完
+  const decoder = new Decoder()
   if (bridge.active() || !body.stream) {
     let text = ""
     let reasoning = ""
-    for await (const x of deltas(res)) {
+    for await (const x of deltas(res, { decoder })) {
       if (x.text) text += x.text
       if (x.reasoning) reasoning += x.reasoning
     }
+    if (decoder.restriction) throw decoder.restriction
     if (!text && !reasoning) throw new DoubaoError(502, "豆包工作没有返回回答")
     const message = bridge.active() ? bridge.message(text) : { role: "assistant", content: text }
     if (reasoning) message.reasoning_content = reasoning
@@ -478,14 +539,16 @@ export async function completions(c, account, body, signal) {
   }
 
   // 纯文本流式：先拿到第一段再回 200，这样上游一开始就报错时网关还能换账号重试
-  const it = deltas(res)
+  const it = deltas(res, { decoder })
   const first = await it.next()
+  if (decoder.restriction) throw decoder.restriction
   const enc = new TextEncoder()
   let text = ""
   let reasoning = ""
   const stream = new ReadableStream({
     async start(ctl) {
       const emit = (x) => {
+        if (decoder.restriction) throw decoder.restriction
         if (x.text) {
           text += x.text
           ctl.enqueue(enc.encode(chunk({ role: "assistant", content: x.text }, null)))
@@ -498,6 +561,7 @@ export async function completions(c, account, body, signal) {
       try {
         if (!first.done) emit(first.value)
         if (!first.done) for await (const x of it) emit(x)
+        if (decoder.restriction) throw decoder.restriction
         if (!text && !reasoning) throw new DoubaoError(502, "豆包工作完成响应但没有回答正文")
         ctl.enqueue(enc.encode(chunk({}, "stop", { usage: usage(text, reasoning) })))
         ctl.enqueue(enc.encode("data: [DONE]\n\n"))
@@ -514,12 +578,15 @@ export async function completions(c, account, body, signal) {
 export function modelTable(cat) {
   const out = {}
   for (const [k, m] of Object.entries(cat.models)) {
-    const ctx = Number(m.extra?.context_window ?? m.extra?.max_input_tokens) || 256000
+    const ctx = Number(m.extra?.context_window ?? m.extra?.max_input_tokens ?? m.extra?.total_window_size) || 256000
     out[k] = {
       name: m.name,
       limit: { context: ctx, output: 32768 },
       tool_call: true,
       reasoning: m.deepThink !== 0 || m.modeId !== undefined,
+      ...(m.reasoningLevels?.length
+        ? { reasoningEffortLevels: m.reasoningLevels.map((l) => ({ 3: "low", 4: "medium", 8: "medium", 5: "high", 6: "xhigh", 7: "max" })[l]).filter(Boolean) }
+        : {}),
       attachment: false,
       modalities: { input: ["text"], output: ["text"] },
     }

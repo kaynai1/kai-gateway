@@ -194,27 +194,49 @@ async function request(method, url, region, body) {
     throw new AccioError(502, `无法连接 Accio：${e?.message ?? e}`)
   }
 }
-async function payloadOf(res, action) {
-  if (!res.ok) {
-    const hint = res.status === 401 || res.status === 403 ? "，请确认凭证有效或重新登录" : res.status === 429 ? "，请稍后重试" : ""
-    throw new AccioError(res.status === 403 ? 401 : res.status, `Accio ${action}失败（HTTP ${res.status}）${hint}`, res.status === 401 || res.status === 403 ? { signIn: "expired" } : {})
+// HTTP 成功不代表业务成功：先看 success / code / NOT_LOGIN，再读 data（a2p accio/auth.rs）
+function redactFields(p, secrets = []) {
+  if (!isObj(p)) return p
+  for (const k of ["code", "message", "msg"]) {
+    if (typeof p[k] !== "string") continue
+    let t = p[k]
+    for (const sec of secrets) if (sec) t = t.split(sec).join("[已隐藏]")
+    p[k] = [...t].filter((ch) => ch >= " " && ch !== "\x7f").slice(0, 300).join("")
   }
-  const p = await res.json().catch(() => null)
+  return p
+}
+async function payloadOf(res, action, secrets = res?.secrets ?? []) {
+  const p = redactFields(await res.json().catch(() => null), secrets)
+  const code = str(p?.code)
+  const message = str(p?.message) || str(p?.msg) || str(p?.errorMessage)
+  const businessFailed = p?.success === false || (code && code !== "0" && code !== "200") || message.toUpperCase() === "NOT_LOGIN"
+  if (!res.ok || businessFailed) {
+    const upstream = Number.parseInt(code, 10)
+    const cls = res.ok && Number.isFinite(upstream) && upstream >= 0 && upstream <= 65535 ? upstream : res.status
+    const kind = classifyUpstream(cls, `${code} ${message}`)
+    const status = kind === "auth" ? 401 : kind === "quota" ? 429 : !res.ok ? res.status : 502
+    let detail = `HTTP ${res.status}`
+    if (code) detail += `，业务码 ${code}`
+    if (message && message !== "0") detail += `，${message}`
+    const hint = kind === "auth" ? "，登录授权不可用，请尝试刷新凭证或重新登录" : kind === "quota" ? "，请检查剩余额度或稍后重试" : ""
+    throw new AccioError(status, `Accio ${action}失败（${detail}）${hint}`, { code: "accio_upstream", ...(kind === "auth" ? { signIn: "expired" } : {}) })
+  }
   if (!isObj(p)) throw new AccioError(502, `Accio ${action}未返回有效 JSON 对象`)
-  if (p.success === false) {
-    const msg = str(p.message) || str(p.msg) || str(p.errorMessage) || `code=${str(p.code)}`
-    const auth = /token|login|登录|unauthor/i.test(msg)
-    throw new AccioError(auth ? 401 : 502, `Accio ${action}失败：${msg}`, auth ? { signIn: "expired" } : {})
-  }
   return p
 }
 const unwrapData = (p) => (isObj(p?.data) ? p.data : p)
 async function getWithToken(region, path, token) {
   const u = new URL(gatewayBase() + path)
   if (token) u.searchParams.set("accessToken", token)
-  return request("GET", u.href, region)
+  const res = await request("GET", u.href, region)
+  res.secrets = [token]
+  return res
 }
-const postJson = (region, path, body) => request("POST", gatewayBase() + path, region, body)
+async function postJson(region, path, body) {
+  const res = await request("POST", gatewayBase() + path, region, body)
+  res.secrets = ["accessToken", "refreshToken", "token", "code", "codeVerifier"].map((k) => (typeof body?.[k] === "string" ? body[k] : "")).filter(Boolean)
+  return res
+}
 
 async function fetchProfile(c) {
   return unwrapData(await payloadOf(await getWithToken(c.region, "/api/auth/userinfo", c.access), "用户信息查询"))
@@ -487,10 +509,10 @@ function buildUpstreamBody(body, entry, token, effort) {
 // ── errors ─────────────────────────────────────────────────────────────────
 
 const QUOTA_HINTS = ["积分", "余额", "额度", "quota", "insufficient", "credit", "exceeded", "limit reached", "rate limit", "too many requests"]
-const AUTH_HINTS = ["unauthorized", "not logged in", "invalid token", "token expired", "invalid_token"]
+const AUTH_HINTS = ["unauthorized", "not logged in", "not_login", "invalid token", "token expired", "invalid_token"]
 function classifyUpstream(status, message) {
   const lower = String(message ?? "").toLowerCase()
-  if (status === 401 || status === 403) return "auth"
+  if (status === 401) return "auth"
   if (status === 429) return "quota"
   if (AUTH_HINTS.some((h) => lower.includes(h))) return "auth"
   if (QUOTA_HINTS.some((h) => lower.includes(h))) return "quota"
@@ -544,6 +566,10 @@ function parseFrame(data) {
     errorCode: str(field(v, "errorCode", "error_code")),
     errorMessage: str(field(v, "errorMessage", "error_message")),
   }
+}
+const frameStatus = (f) => {
+  const n = Number.parseInt(String(f.errorCode ?? ""), 10)
+  return /^\d+$/.test(String(f.errorCode ?? "")) && n <= 65535 ? n : 200
 }
 const frameIsError = (f) => !!(f.errorCode || f.errorMessage)
 const frameText = (f) => `${f.errorCode ? `[${f.errorCode}] ` : ""}${f.errorMessage}`
@@ -813,13 +839,19 @@ export async function AccioAuthPlugin(input = {}) {
     }
     return p
   }
+  // 在途请求被拒时，别的请求可能已完成续期：凭证已变就直接用新的，不再消耗旧 refreshToken
+  async function afterRejection(getAuth, rejected) {
+    const cur = credsOf(await getAuth())
+    if (cur.access && (cur.access !== rejected.access || cur.refresh !== rejected.refresh || cur.expires > rejected.expires)) return cur
+    return fresh(getAuth, true)
+  }
   async function withCreds(getAuth, fn) {
     let c = await fresh(getAuth)
     try {
       return await fn(c)
     } catch (e) {
       if (e?.status !== 401 || !c.refresh) throw e
-      c = await fresh(getAuth, true)
+      c = await afterRejection(getAuth, c)
       return fn(c)
     }
   }
@@ -836,7 +868,7 @@ export async function AccioAuthPlugin(input = {}) {
         last = `目录请求失败：${e.message}`
         continue
       }
-      if (res.status === 401 || res.status === 403) throw new AccioError(401, `Accio 目录返回 HTTP ${res.status}（凭证可能已失效，请重新登录）`, { signIn: "expired" })
+      if (res.status === 401) throw new AccioError(401, `Accio 目录返回 HTTP ${res.status}（凭证可能已失效，请重新登录）`, { signIn: "expired" })
       if (!res.ok) {
         last = `上游返回 HTTP ${res.status}（请稍后重试）`
         continue
@@ -918,7 +950,7 @@ export async function AccioAuthPlugin(input = {}) {
               break
             }
             if (frameIsError(f)) {
-              const kind = classifyUpstream(200, frameText(f))
+              const kind = classifyUpstream(frameStatus(f), frameText(f))
               failure = { kind, status: kindStatus[kind], message: `Accio 上游错误：${frameText(f)}` }
               break
             }
@@ -941,7 +973,7 @@ export async function AccioAuthPlugin(input = {}) {
       }
       if (failure?.kind === "auth" && attempt === 0 && c.refresh) {
         try {
-          c = await fresh(getAuth, true)
+          c = await afterRejection(getAuth, c)
           continue
         } catch (e) {
           return errorRes(401, e?.message ?? String(e), "auth_error")
@@ -957,7 +989,7 @@ export async function AccioAuthPlugin(input = {}) {
               const f = await source.next()
               if (!f) break
               if (frameIsError(f)) {
-                const kind = classifyUpstream(200, frameText(f))
+                const kind = classifyUpstream(frameStatus(f), frameText(f))
                 return errorRes(kindStatus[kind], `Accio 上游错误：${frameText(f)}`)
               }
               tr.consume(f)
@@ -1092,11 +1124,15 @@ export async function AccioAuthPlugin(input = {}) {
             let sub = null
             try {
               const sres = await getWithToken(c.region, "/api/entitlement/currentSubscription", c.access)
-              if (sres.ok) sub = unwrapData(await sres.json())
-            } catch {}
+              sub = unwrapData(await payloadOf(sres, "订阅查询"))
+            } catch (e) {
+              // 免费账号可以没有订阅；鉴权失败仍要触发续期重试
+              if (e?.status === 401) throw e
+            }
             return { quota, sub, c }
           })
-          const used = Math.min(100, Math.max(0, num(quota?.usagePercent ?? quota?.usage_percent) ?? 0))
+          const used = num(quota?.usagePercent ?? quota?.usage_percent)
+          if (used == null || !Number.isFinite(used) || used < 0 || used > 100) throw new AccioError(502, "Accio 额度查询未返回有效用量，无法确认剩余额度")
           const countdown = num(quota?.refreshCountdownSeconds ?? quota?.refresh_countdown_seconds)
           const windows = [
             {

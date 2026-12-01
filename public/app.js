@@ -642,14 +642,16 @@ function editChan(key) {
     </div>
     <div class="field"><label class="check"><input type="checkbox" id="ec-en" ${c.enabled ? "checked" : ""} />启用（参与网关路由）</label></div>
     ${p.checkin ? `<div class="field"><label class="check"><input type="checkbox" id="ec-ck" ${c.checkin_enabled ? "checked" : ""} />参与每日自动签到</label></div>` : ""}
+    ${c.provider === "workbuddy" ? `<div class="field"><label class="check"><input type="checkbox" id="ec-skip" ${c.skip_tasks ? "checked" : ""} />不参与成长任务（只转发；令牌保活照常）</label><div class="help">跳过活跃上报、猫猫旅行、活动任务、连登兑换/抽奖。适合签到恒报错的企业账号。</div></div>` : ""}
     ${guardFields(c)}
     <div class="small muted">账号标识：<code>${esc(c.key)}</code> · 添加于 ${esc(fmtTime(c.created_at))}</div>`,
     `<button class="btn" onclick="closeModal()">取消</button><button class="btn primary" onclick="saveChan('${esc(key)}')">保存</button>`);
 }
 async function saveChan(key) {
   const ck = $("#ec-ck");
+  const sk = $("#ec-skip");
   try {
-    await api("/api/channels/update", { key, name: $("#ec-name").value.trim(), priority: Number($("#ec-pri").value), weight: Number($("#ec-w").value), enabled: $("#ec-en").checked, ...(ck ? { checkin_enabled: ck.checked } : {}), ...guardVals() });
+    await api("/api/channels/update", { key, name: $("#ec-name").value.trim(), priority: Number($("#ec-pri").value), weight: Number($("#ec-w").value), enabled: $("#ec-en").checked, ...(ck ? { checkin_enabled: ck.checked } : {}), ...(sk ? { skip_tasks: sk.checked } : {}), ...guardVals() });
     closeModal();
     toast("已保存");
     render();
@@ -837,7 +839,7 @@ function checkinTable(rows) {
     .join("")}</table>`;
 }
 
-const TASK_ZH = { keepalive: "令牌保活", activity: "活跃上报", travel: "猫猫旅行", wb_streak: "连登兑换/抽奖", zcode_activation: "ZCode 激活上报", raccoon_mobile: "小浣熊手机端首登奖励", loomy_onboarding: "Loomy 新手任务", astudio_initapp: "AStudio 每日登录兜底" };
+const TASK_ZH = { keepalive: "令牌保活", activity: "活跃上报", travel: "猫猫旅行", growth: "活动任务", wb_streak: "连登兑换/抽奖", zcode_activation: "ZCode 激活上报", raccoon_mobile: "小浣熊手机端首登奖励", loomy_onboarding: "Loomy 新手任务", astudio_initapp: "AStudio 每日登录兜底" };
 const TASK_TAG = { ok: "ok", skip: "", failed: "bad" };
 const TASK_OUT = { ok: "完成", skip: "跳过", failed: "失败" };
 function tasksSection(t) {

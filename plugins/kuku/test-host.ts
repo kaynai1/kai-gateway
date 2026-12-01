@@ -12,7 +12,9 @@ const BDUSS = "GOODBDUSS-0123456789abcdef";
 const PTOKEN = "ptoken0123456789abcdef";
 const BIZ = "BIZSTOKEN-genflowpro";
 const KEY = "34868b316de55815273b2616954b0286";
+const TOK = "abcdef0123456789".repeat(4);
 const st = {
+  jsMode: "api" as "api" | "null",
   signed: false, // 30-day signed today
   activity: true, // 30-day activity configured
   freeClaimed: false,
@@ -84,14 +86,17 @@ const server = Bun.serve({
         if (req.headers.get("referer") !== "https://kuku.baidu.com/operation/activitys/kukuPcSignAct/main") return j({ errno: 8001 });
         return j({ errno: 0, data: { signed_today: st.signed, continuous_days: st.signed ? 4 : 3, total_days: 9 } });
       case "/operation/activitys/api/getJsToken":
-        return j({ errno: 0, data: { jsToken: encodeURIComponent('function fn(a){return a};fn("ABCDEF0123")') } });
+        if (st.jsMode === "null") return j({ errno: 0, data: { jsToken: null } });
+        return j({ errno: 0, data: { jsToken: encodeURIComponent(`function fn(a){return a};fn("${TOK}")`) } });
+      case "/operation/activitys/kukuPcSignAct/main":
+        return new Response(`<html><script src="x.js"></script><script>var x=1;function gt(a){window.jsToken=a;jsToken = a;gt("${TOK}");</script></html>`, { headers: { "content-type": "text/html" } });
       case "/act/v2/kukuai30/signin":
         st.signinQuery = u.search;
-        if (q.get("jsToken") !== "ABCDEF0123") return j({ errno: 8002, show_msg: "token" });
+        if (q.get("jsToken") !== TOK) return j({ errno: 8002, show_msg: "token" });
         if (q.get("aid") !== "15459") return j({ errno: 8001, show_msg: "aid" });
         if (st.signed) return j({ errno: 10152 });
         st.signed = true;
-        return j({ errno: 0, data: { continuous: 4, signed_today: true } });
+        return j({ errno: 0, data: { continuous: 4, signed_today: true, total_days: 10 } });
       case "/api/genflowpro/freepoint/homenew":
         if (!biz) return j({ errno: -6, show_msg: "未登录" });
         return j({ errno: 0, data: { activities: [{ activity_key: "a", tabs: [] }] } });
@@ -163,9 +168,17 @@ ok(!usage?.error && usage.windows[0]?.balance === 1100 && usage.windows[0].displ
 // 30-day sign-in: claimed, then already-done
 const c1 = await host.checkinOf(key);
 ok(c1.outcome === "claimed" && c1.credit === "10 积分" && c1.streak === 4 && /连续 4 天/.test(c1.message ?? ""), "30-day check-in claimed", c1);
-ok(/aid=15459/.test(st.signinQuery) && /jsToken=ABCDEF0123/.test(st.signinQuery), "signin sent jsToken + aid", st.signinQuery);
+ok(/aid=15459/.test(st.signinQuery) && st.signinQuery.includes(`jsToken=${TOK}`), "signin sent jsToken + aid", st.signinQuery);
 const c2 = await host.checkinOf(key);
 ok(c2.outcome === "done" && /今日已签到/.test(c2.message ?? ""), "30-day check-in already done", c2);
+ok(/累计 10 天/.test(c1.message ?? ""), "total_days taken from signin response", c1.message);
+// jsToken null → read the same token from the activity page inline script (not executed)
+st.signed = false;
+st.jsMode = "null";
+st.signinQuery = "";
+const c2b = await host.checkinOf(key);
+ok(c2b.outcome === "claimed" && st.signinQuery.includes(`jsToken=${TOK}`), "jsToken null → activity page fallback", { c2b, q: st.signinQuery });
+st.jsMode = "api";
 // activity gone → freepoint fallback
 st.activity = false;
 const c3 = await host.checkinOf(key);

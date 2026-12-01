@@ -12,6 +12,10 @@ export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 // 上游按 pc_version 下发模型菜单；只有 runtime_version 时会成功返回空菜单。
 const DEFAULT_CLIENT_VERSION = "2.33.5"
+// 控制面（启动配置 / 商业化 / 活动）按新版客户端身份请求（a2p doubaowork/api.rs）
+const CONTROL_CLIENT_VERSION = "2.34.12"
+export const controlPath = (p) => p === "/alice/basic/launch" || p === "/alice/user/launch" || p.startsWith("/alice/commerce/") || p.startsWith("/alice/ug/")
+const clientVersion = (c, p) => (c.clientVersion && String(c.clientVersion).trim()) || (controlPath(p) ? CONTROL_CLIENT_VERSION : DEFAULT_CLIENT_VERSION)
 const MAX_COOKIE_BYTES = 64 * 1024
 const LABEL = "豆包工作："
 
@@ -132,6 +136,8 @@ export function parseExtra(raw) {
   if (usable(q.get("device_id"))) o.deviceId = usable(q.get("device_id"))
   if (usable(q.get("web_id"))) o.webId = usable(q.get("web_id"))
   if (usable(q.get("fp"))) o.fingerprint = usable(q.get("fp"))
+  if (usable(q.get("tea_uuid"))) o.teaUuid = usable(q.get("tea_uuid"))
+  if (usable(q.get("web_tab_id"))) o.webTabId = usable(q.get("web_tab_id"))
   const pv = q.get("pc_version") || q.get("doubao_pc_version")
   if (pv && /^[0-9.]{1,20}$/.test(pv)) o.clientVersion = pv
   if (!Object.keys(o).length) throw new DoubaoError(400, "粘贴的地址里没有 device_id，请换一条 www.doubao.com 的接口请求地址")
@@ -151,24 +157,33 @@ export function credentialsOf(auth) {
     webId: usable(meta.webId) ?? usable(p.get("web_id")),
     fingerprint: meta.fingerprint ?? p.get("s_v_web_id") ?? p.get("fp"),
     clientVersion: meta.clientVersion,
+    teaUuid: usable(meta.teaUuid),
+    webTabId: usable(meta.webTabId),
     channel: meta.channel,
     chromiumVersion: meta.chromiumVersion,
     userAgent: meta.userAgent,
   }
 }
 
-export function headers(c) {
-  return {
+export function headers(c, p = "") {
+  const h = {
     cookie: c.cookieHeader,
     origin: BASE_URL.startsWith("http://127.0.0.1") || BASE_URL.startsWith("http://localhost") ? BASE_URL : DEFAULT_BASE,
     referer: `${DEFAULT_BASE}/chat/`,
     "user-agent": c.userAgent || USER_AGENT,
     "Agw-Js-Conv": "str",
   }
+  if (controlPath(p)) {
+    if (p.startsWith("/alice/ug/")) h.referer = `${DEFAULT_BASE}/pc/agent-explore`
+    if (h["user-agent"].trim() === USER_AGENT) h["user-agent"] = `${USER_AGENT} SamanthaDoubaoWork/${clientVersion(c, p)}`
+    h.accept = "application/json, text/plain, */*"
+  }
+  return h
 }
 
 export function endpoint(c, path) {
-  const v = (c.clientVersion && String(c.clientVersion).trim()) || DEFAULT_CLIENT_VERSION
+  const v = clientVersion(c, path)
+  const control = controlPath(path)
   const q = [
     ["aid", "1044603"],
     ["real_aid", "1044603"],
@@ -179,7 +194,7 @@ export function endpoint(c, path) {
     ["doubao_device_platform", "desktop"],
     ["client_platform", "pc_client"],
     ["pkg_type", "release_version"],
-    ["runtime", "web"],
+    ["runtime", control ? "local_web" : "web"],
     ["runtime_version", "3.42.2"],
     ["pc_version", v],
     ["doubao_pc_version", v],
@@ -191,10 +206,13 @@ export function endpoint(c, path) {
   if (c.webId) q.push(["web_id", c.webId])
   if (c.chromiumVersion) q.push(["chromium_version", c.chromiumVersion])
   if (c.channel) q.push(["channel", c.channel])
-  if (c.deviceId) {
-    q.push(["device_id", c.deviceId])
-    q.push(["fp", `verify_${c.deviceId}`])
-  } else if (c.fingerprint) q.push(["fp", c.fingerprint])
+  if (c.deviceId) q.push(["device_id", c.deviceId])
+  if (c.fingerprint && (control || !c.deviceId)) q.push(["fp", c.fingerprint])
+  else if (c.deviceId) q.push(["fp", `verify_${c.deviceId}`])
+  if (control) {
+    if (c.teaUuid) q.push(["tea_uuid", c.teaUuid])
+    if (c.webTabId) q.push(["web_tab_id", c.webTabId])
+  }
   return `${BASE_URL}${path}?${q.map(([k, val]) => `${encode(k)}=${encode(val)}`).join("&")}`
 }
 
@@ -219,12 +237,37 @@ export function riskVerify(value) {
   return typeof parsed.verify_scene === "string" ? parsed.verify_scene : ""
 }
 
+export const SUBSCRIPTION_REQUIRED = "豆包工作官方确认当前账号不能使用此订阅专属模型；这不是登录过期，也不是已确认的请求频率限制"
+export const MODEL_RESTRICTED = "豆包工作官方限制了当前模型的使用；请在官方客户端核对订阅与模型权限，未将限制提示当作正常回答"
+// 本轮官方商业限制标记（restriction.rs）：只认 ext 里的拦截标记，不把订阅提示正文当成回答
+const asObj = (v) => {
+  if (v && typeof v === "object" && !Array.isArray(v)) return v
+  if (typeof v === "string" && v.length <= 64 * 1024) {
+    try {
+      const o = JSON.parse(v)
+      return o && typeof o === "object" && !Array.isArray(o) ? o : undefined
+    } catch {}
+  }
+  return undefined
+}
+export function restriction(ext) {
+  if (!ext || typeof ext !== "object") return undefined
+  if (ext.not_in_chat_context !== "commerce_intake_block" && ext.expose_scene !== "commerce-moa-intake_cta") return undefined
+  const snap = asObj(asObj(ext.inner_paywall_cta_param)?.snapshot)
+  return snap && snap.user_tier === "free" && snap.is_free === false && snap.remaining_free_quota === false
+    ? new DoubaoError(403, SUBSCRIPTION_REQUIRED, { code: "doubaowork_subscription_required" })
+    : new DoubaoError(403, MODEL_RESTRICTED, { code: "doubaowork_model_restricted" })
+}
+
 export function upstreamError(status, value) {
   const detail =
     (value?.error_detail && typeof value.error_detail === "object" && value.error_detail) ||
     (value?.error && typeof value.error === "object" && value.error) ||
     value
-  const code = number(detail?.code) ?? number(detail?.error_code) ?? number(value?.code) ?? number(value?.error_code)
+  const scode = typeof detail?.code === "string" ? detail.code : typeof value?.code === "string" ? value.code : ""
+  if (scode === "doubaowork_subscription_required") return new DoubaoError(403, SUBSCRIPTION_REQUIRED, { code: scode })
+  if (scode === "doubaowork_model_restricted") return new DoubaoError(403, MODEL_RESTRICTED, { code: scode })
+  const code = number(detail?.upstream_code) ?? number(value?.upstream_code) ?? number(detail?.code) ?? number(detail?.error_code) ?? number(value?.code) ?? number(value?.error_code)
   const message =
     ["message", "msg", "error_msg", "error_message", "detail"].map((k) => detail?.[k]).find((t) => typeof t === "string" && t.trim()) ??
     (typeof value === "string" ? value : "上游返回了无法解析的错误")
@@ -269,7 +312,7 @@ export async function send(c, path, body, { signal, fetchImpl = fetch } = {}) {
   try {
     res = await fetchImpl(endpoint(c, path), {
       method: "POST",
-      headers: { ...headers(c), "content-type": "application/json" },
+      headers: { ...headers(c, path), "content-type": "application/json" },
       body: JSON.stringify(body ?? {}),
       redirect: "manual",
       signal: signal ?? AbortSignal.timeout(30000),

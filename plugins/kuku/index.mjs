@@ -44,6 +44,7 @@ const CHANNEL_NAME = "kuku_web_genflowpro_v1"
 const SESSION_TTL = 600_000
 const CATALOG_TTL = 10 * 60_000
 const ACTIVITY_REFERER = "https://kuku.baidu.com/operation/activitys/kukuPcSignAct/main"
+const activityUrl = () => `${base()}/operation/activitys/kukuPcSignAct/main`
 const ACTIVITY_AID = 15459
 const ACTIVITY_SIGN_POINT = 10
 const DAILY_TASKS = [
@@ -552,19 +553,171 @@ async function queryPoints(c) {
 
 // ── checkin.rs ─────────────────────────────────────────────────────────────
 
-// 风控 token 是 URL 编码的 JS 片段：function fn(a){…};fn("HEX")，取最后一对引号里的值
-export function extractJsToken(raw) {
-  let s = String(raw ?? "")
-  try {
-    s = decodeURIComponent(s)
-  } catch {
-    s = s.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+// 风控 token：接口返回 URL 编码的 JS 片段 function fn(a){…};fn("HEX")，也可能是 null；
+// 为 null 时从活动页内联脚本里读同一凭证。只做文本解析，绝不执行上游脚本（a2p kuku/checkin/token.rs）。
+const MAX_TEXT = 1024 * 1024
+const isIdent = (ch) => /[A-Za-z0-9_$]/.test(ch ?? "")
+function validToken(t) {
+  return typeof t === "string" && t.length >= 64 && t.length <= 256 && t.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(t)
+}
+function pctDecode(s) {
+  const bytes = []
+  for (let i = 0; i < s.length; ) {
+    if (s[i] === "%" && i + 2 < s.length && /^[0-9a-fA-F]{2}$/.test(s.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(s.slice(i + 1, i + 3), 16))
+      i += 3
+      continue
+    }
+    for (const b of Buffer.from(s[i])) bytes.push(b)
+    i++
   }
-  const end = s.lastIndexOf('"')
-  if (end < 0) return ""
-  const start = s.lastIndexOf('"', end - 1)
-  if (start < 0) return ""
-  return s.slice(start + 1, end)
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes))
+  } catch {
+    return null
+  }
+}
+function identifier(text) {
+  const t = text.trimStart()
+  if (!/^[A-Za-z_$]/.test(t)) return null
+  let n = 0
+  while (n < t.length && isIdent(t[n])) n++
+  return [t.slice(0, n), t.slice(n)]
+}
+function tokenLiteral(text) {
+  const t = text.trimStart()
+  const q = t[0]
+  if (q !== "'" && q !== '"' && q !== "`") return null
+  const end = t.indexOf(q, 1)
+  if (end < 0) return null
+  const tok = t.slice(1, end)
+  return validToken(tok) ? [tok, t.slice(end + 1)] : null
+}
+function callToken(script, name) {
+  let pos = script.indexOf(name)
+  while (pos >= 0) {
+    const prev = script[pos - 1]
+    if (!(pos > 0 && (isIdent(prev) || prev === "."))) {
+      const after = script.slice(pos + name.length).trimStart()
+      if (after.startsWith("(")) {
+        const lit = tokenLiteral(after.slice(1))
+        if (lit && lit[1].trimStart().startsWith(")")) return lit[0]
+      }
+    }
+    pos = script.indexOf(name, pos + 1)
+  }
+  return null
+}
+function fragmentToken(script) {
+  let pos = script.indexOf("jsToken")
+  for (; pos >= 0; pos = script.indexOf("jsToken", pos + 1)) {
+    if (pos > 0 && isIdent(script[pos - 1])) continue
+    const after = script.slice(pos + 7).trimStart()
+    if (!after.startsWith("=")) continue
+    const value = after.slice(1)
+    const lit = tokenLiteral(value)
+    if (lit) return lit[0]
+    const v = identifier(value)
+    if (!v) continue
+    const fstart = script.lastIndexOf("function", pos)
+    if (fstart < 0) continue
+    const nm = identifier(script.slice(fstart + 8, pos))
+    if (!nm) continue
+    const args = nm[1].trimStart()
+    if (!args.startsWith("(")) continue
+    const param = identifier(args.slice(1))
+    if (!param || param[0] !== v[0]) continue
+    let rest = param[1].trimStart()
+    if (!rest.startsWith(")")) continue
+    rest = rest.slice(1).trimStart()
+    if (!rest.startsWith("{")) continue
+    if (rest.slice(1).includes("}")) continue
+    const tok = callToken(script.slice(pos), nm[0])
+    if (tok) return tok
+  }
+  return null
+}
+function scriptToken(text) {
+  const lower = text.toLowerCase()
+  if (!lower.includes("<script")) return fragmentToken(text)
+  let off = 0
+  for (;;) {
+    const start = lower.indexOf("<script", off)
+    if (start < 0) return null
+    const head = start + 7
+    const b = lower[head]
+    if (b === undefined) return null
+    if (b !== ">" && !/\s/.test(b)) {
+      off = head
+      continue
+    }
+    const gt = lower.indexOf(">", head)
+    if (gt < 0) return null
+    const end = lower.indexOf("</script", gt + 1)
+    if (end < 0) return null
+    const tok = fragmentToken(text.slice(gt + 1, end))
+    if (tok) return tok
+    off = end + 8
+  }
+}
+export function extractJsToken(raw) {
+  if (typeof raw !== "string" || raw.length > MAX_TEXT) return ""
+  let text = raw.trim()
+  for (let i = 0; i <= 3; i++) {
+    if (validToken(text)) return text
+    const tok = scriptToken(text)
+    if (tok) return tok
+    const dec = pctDecode(text)
+    if (dec == null || dec === text) break
+    text = dec
+  }
+  return ""
+}
+async function activityPage(headers) {
+  let res
+  try {
+    res = await fetch(activityUrl(), { headers: { ...headers, Accept: "text/html,application/xhtml+xml" }, signal: AbortSignal.timeout(30_000) })
+  } catch (e) {
+    throw new Error(`活动页读取失败：${e?.message ?? e}`)
+  }
+  const host = new URL(res.url || activityUrl()).host
+  if (host !== new URL(activityUrl()).host) throw new Error("活动页跳转到其他站点，请确认该账号已登录库库")
+  if (!res.ok) throw new Error(`活动页返回 HTTP ${res.status}`)
+  if (Number(res.headers.get("content-length") ?? 0) > MAX_TEXT) throw new Error("活动页响应过大，未解析签到凭证")
+  const buf = new Uint8Array(await res.arrayBuffer())
+  if (buf.length > MAX_TEXT) throw new Error("活动页响应过大，未解析签到凭证")
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf)
+  } catch {
+    throw new Error("活动页不是有效的 UTF-8 文本")
+  }
+}
+async function fetchJsToken(headers) {
+  let problem
+  try {
+    const v = await request(`${base()}/operation/activitys/api/getJsToken`, { headers })
+    const errno = int(v?.errno)
+    if (errno != null && errno !== 0) problem = `凭证接口返回 errno=${errno}`
+    else {
+      const raw = v?.data?.jsToken ?? v?.jsToken
+      if (typeof raw === "string" && raw.trim()) {
+        const tok = extractJsToken(raw)
+        if (tok) return { token: tok }
+        problem = "凭证接口返回的 jsToken 格式无法识别"
+      } else problem = "凭证接口未返回 jsToken"
+    }
+  } catch (e) {
+    if (e?.status === 401) return { error: `签到凭证获取失败：${e.message}` }
+    problem = `凭证接口请求失败：${e?.message ?? e}`
+  }
+  let html
+  try {
+    html = await activityPage(headers)
+  } catch (e) {
+    return { error: `签到凭证获取失败（${problem}；${e.message}）` }
+  }
+  const tok = extractJsToken(html)
+  return tok ? { token: tok } : { error: `签到凭证解析失败（${problem}；活动页未找到可识别的 jsToken）` }
 }
 function activityConfig(v) {
   const rows = Array.isArray(v?.data) ? v.data : []
@@ -602,14 +755,9 @@ async function signinThirtyDays(c, log) {
   let continuous = int(d.continuous_days) ?? 0
   let total = int(d.total_days) ?? 0
   if (d.signed_today === true) return { kind: "already", continuous, total }
-  let tokenValue
-  try {
-    tokenValue = await request(`${base()}/operation/activitys/api/getJsToken`, { headers })
-  } catch (e) {
-    return { kind: "failed", message: `签到凭证获取失败：${e.message}` }
-  }
-  const token = extractJsToken(tokenValue?.data?.jsToken)
-  if (!token) return { kind: "failed", message: "签到凭证为空（jsToken 解析失败）" }
+  const jt = await fetchJsToken(headers)
+  if (!jt.token) return { kind: "failed", message: jt.error }
+  const token = jt.token
   let signed
   try {
     signed = await request(`${base()}/act/v2/kukuai30/signin?tid=${cfg.tid}&jsToken=${token}&aid=${ACTIVITY_AID}`, { method: "POST", headers, form: [] })
@@ -620,7 +768,7 @@ async function signinThirtyDays(c, log) {
   if (errno === 0) {
     const sd = signed?.data ?? {}
     continuous = int(sd.continuous) ?? continuous
-    total = Math.max(total, continuous)
+    total = Math.max(int(sd.total_days) ?? total + 1, continuous)
     if (sd.signed_today === false) return { kind: "failed", message: "上游未确认签到完成" }
     return { kind: "signed", continuous, total, point: cfg.point }
   }

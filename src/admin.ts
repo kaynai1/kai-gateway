@@ -19,7 +19,7 @@ import { chatCompletions, type Token } from "./relay";
 const STATIC = join(import.meta.dir, "..", "public");
 const SESSION_MS = 7 * 24 * 3600 * 1000;
 const STARTED = Date.now();
-export const VERSION = "0.7.2";
+export const VERSION = "0.7.3";
 
 // ---- 管理员 ----
 export async function seedAdmin() {
@@ -179,6 +179,7 @@ async function api(req: Request, url: URL, ip: string): Promise<Response> {
         checkin_enabled: body.checkin_enabled === undefined ? c.checkin_enabled : body.checkin_enabled ? 1 : 0,
       };
       db.query("UPDATE channels SET name = ?, enabled = ?, weight = ?, priority = ?, checkin_enabled = ? WHERE key = ?").run(v.name, v.enabled, v.weight, v.priority, v.checkin_enabled, c.key);
+      if (body.skip_tasks !== undefined) db.query("UPDATE channels SET skip_tasks = ? WHERE key = ?").run(body.skip_tasks ? 1 : 0, c.key);
       if (body.max_concurrency !== undefined) db.query("UPDATE channels SET max_concurrency = ? WHERE key = ?").run(Math.max(0, Math.min(50, Number(body.max_concurrency) || 0)), c.key);
       if (body.proxy !== undefined && body.proxy !== "__keep__") {
         const px = String(body.proxy).trim();

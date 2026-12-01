@@ -17,6 +17,7 @@ const state = {
   llmHeaders: [] as Record<string, string>[],
   llmQuery: [] as string[],
   configPath: "",
+  quotaMode: "ok" as "ok" | "notlogin" | "bad",
 };
 const seen: string[] = [];
 const j = (o: any, status = 200) => Response.json(o, { status });
@@ -87,6 +88,8 @@ const server = Bun.serve({
     }
     if (u.pathname === "/api/entitlement/quota") {
       if (u.searchParams.get("accessToken") !== state.access) return j({ success: false }, 401);
+      if (state.quotaMode === "notlogin") return j({ success: false, code: "40100", message: `not_login token=${state.access}` }); // HTTP 200 business failure, echoes the token
+      if (state.quotaMode === "bad") return j({ success: true, data: { usagePercent: "n/a" } });
       return j({ success: true, data: { usagePercent: 37.5, refreshCountdownSeconds: 3600 } });
     }
     if (u.pathname === "/api/entitlement/currentSubscription") return j({ success: true, data: { planName: "Free", remainQuota: 420, totalQuota: 600 } });
@@ -200,6 +203,15 @@ await authFile.change((all: any) => {
 const usage: any = await host.usageOf(key);
 ok(!usage.error && (authFile.read() as any)[key].access === "at-3", "proactive refresh (5 min margin)", { access: (authFile.read() as any)[key].access, err: usage.error });
 ok(usage.windows[0].amount === 37.5 && usage.windows[0].limit === 100 && usage.windows[0].resetsAt > Date.now() && usage.windows[1].limit === 600 && usage.windows[1].amount === 180 && /Free/.test(usage.plan), "usage % + 积分", usage);
+
+// HTTP 200 + NOT_LOGIN = business auth failure → forced refresh once, then still failing → error with token redacted
+state.quotaMode = "notlogin";
+const u2: any = await host.usageOf(key);
+ok(u2.error && /not_login/.test(u2.error) && !/at-\d/.test(u2.error) && /已隐藏/.test(u2.error) && u2.signIn === "expired", "200 NOT_LOGIN treated as auth failure, token redacted", u2);
+state.quotaMode = "bad";
+const u3: any = await host.usageOf(key);
+ok(u3.error && /未返回有效用量/.test(u3.error), "invalid usagePercent is an error, not 0%", u3);
+state.quotaMode = "ok";
 
 // ── paste-token login (CN region, catalog falls back to v2) ──
 const pst: any = await host.startSignIn("accio", 1, { region: "cn", accessToken: `Bearer ${state.access}`, refreshToken: state.refresh });

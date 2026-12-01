@@ -140,7 +140,7 @@ export async function runCheckins(force: boolean, trigger = "定时", only?: str
   }
 }
 
-const TASK_ZH: Record<string, string> = { keepalive: "WorkBuddy 保活", activity: "WorkBuddy 活跃任务", travel: "WorkBuddy 旅行", ...EXTRA_TASK_ZH };
+const TASK_ZH: Record<string, string> = { keepalive: "WorkBuddy 保活", activity: "WorkBuddy 活跃任务", travel: "WorkBuddy 旅行", growth: "WorkBuddy 活动任务", ...EXTRA_TASK_ZH };
 const badOut = (o: string) => o === "failed" || o === "captcha";
 
 // 推送里的「当前余额」：读额度缓存，和后台卡片同一套规则

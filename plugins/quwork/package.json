@@ -1,0 +1,8 @@
+{
+  "name": "kai-gateway-quwork",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "description": "QuWork（人人租 QurWork）渠道：粘贴凭证、OpenAI 兼容对话、积分、每日奖励。参考 Agent2Providers quwork 用 JS 重写。"
+}

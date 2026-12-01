@@ -1,6 +1,17 @@
 // 额度查询：移植自 Agent2Providers doubaowork/quota.rs，输出成网关 usage 的形状
 // {plan, windows:[{name, amount(已用), limit(总量), unit, display, used(已用百分比), resetsAt, aside}], error?}
-import { fnum, number, post } from "./api.mjs"
+import { DoubaoError, fnum, number, post } from "./api.mjs"
+
+// 新版客户端从 quota/summary 读窗口；overview 只用于订阅信息和旧接口兼容（a2p doubaowork/quota.rs）
+const SUMMARY_PATH = "/alice/commerce/sale/subscription/quota/summary/"
+const OVERVIEW_PATH = "/alice/commerce/sale/subscription/overview/"
+const SECTIONS = ["member_info", "window_limit_section", "enterprise_window_limit_section", "quota_package_section", "incentive_quota_section"]
+function quotaData(value) {
+  const d = value?.data ?? value
+  if (!d || typeof d !== "object" || Array.isArray(d) || !SECTIONS.some((k) => d[k] !== undefined))
+    throw new DoubaoError(502, "豆包工作未返回可识别的额度汇总，不能据此判断余额为零，请稍后重新查询")
+  return d
+}
 
 const stamp = (v) => {
   const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN
@@ -38,8 +49,8 @@ function windowOf(name, l, { unlimited = false, reset, aside = false } = {}) {
     ? "不限"
     : remain !== undefined
       ? total !== undefined
-        ? `剩 ${f2(remain)} / ${f2(total)}`
-        : `剩 ${f2(remain)}`
+        ? `剩余 ${f2(remain)} / ${f2(total)} 额度`
+        : `剩余 ${f2(remain)} 额度`
       : pct !== undefined
         ? `剩余 ${pct.toFixed(0)}%`
         : "—"
@@ -55,14 +66,21 @@ function windowOf(name, l, { unlimited = false, reset, aside = false } = {}) {
 }
 
 export async function queryUsage(c) {
-  const overview = await post(c, "/alice/commerce/sale/subscription/overview/", { product_line: "membership" })
-  let entry, entryErr
+  const body = { product_line: "membership" }
+  let summary, overview, overviewErr
   try {
-    entry = await post(c, "/alice/commerce/sale/subscription/entry/config/", {})
+    summary = await post(c, SUMMARY_PATH, body)
+    quotaData(summary)
+    try {
+      overview = await post(c, OVERVIEW_PATH, body)
+    } catch (e) {
+      overviewErr = e
+    }
   } catch (e) {
-    entryErr = e
+    if (e?.status !== 404 && e?.status !== 405) throw e
+    summary = overview = await post(c, OVERVIEW_PATH, body)
   }
-  const data = overview?.data ?? overview
+  const data = quotaData(summary)
   const personal = data?.window_limit_section
   const enterprise = data?.enterprise_window_limit_section
   const hasPersonal = data?.member_info?.hasActiveSubscription === true
@@ -92,7 +110,8 @@ export async function queryUsage(c) {
       windows.push(w)
     }
   }
-  const out = { plan: plan(entry) ?? plan(overview) ?? (windows.length ? undefined : "暂无可用额度"), windows }
-  if (entryErr) out.warnings = [entryErr.message]
+  const out = { plan: (overview && plan(overview)) ?? plan(summary) ?? (windows.length ? undefined : "暂无可用额度"), windows }
+  if (!windows.length) out.empty = true
+  if (overviewErr) out.warnings = [overviewErr.message]
   return out
 }

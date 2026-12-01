@@ -107,6 +107,8 @@ for (const col of [
   "headers TEXT NOT NULL DEFAULT ''",
   "max_concurrency INTEGER NOT NULL DEFAULT 0",
   "proxy TEXT NOT NULL DEFAULT ''",
+  // 0.7.3：账号级「不参与成长任务」（只转发 + 令牌保活）
+  "skip_tasks INTEGER NOT NULL DEFAULT 0",
 ]) {
   try {
     db.exec(`ALTER TABLE channels ADD COLUMN ${col}`);
@@ -160,6 +162,7 @@ export type Channel = {
   usage_at: number | null;
   max_concurrency: number;
   proxy: string;
+  skip_tasks?: number;
   kind: string;
   base_url: string;
   api_key: string;

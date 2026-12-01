@@ -92,7 +92,7 @@ function wbHeaders(a: any): Record<string, string> {
     Accept: "application/json",
     "Content-Type": "application/json",
     "Accept-Language": "zh-CN",
-    "User-Agent": "WorkBuddy/5.9.3",
+    "User-Agent": "WorkBuddy/5.11.3",
     "X-CodeBuddy-Request": "1",
     "X-Product": "SaaS",
     "X-IDE-Type": "WorkBuddy",
@@ -416,6 +416,7 @@ export async function runExtraTasks(force: boolean, trigger = "定时", only?: s
     for (const c of chans) {
       for (const [kind, fn] of Object.entries(TASKS)) {
         if (KIND_PROVIDER[kind] !== c.provider) continue;
+        if (kind === "wb_streak" && c.skip_tasks) continue; // 账号级「不参与成长任务」
         if (!force) {
           if (ONE_TIME.has(kind) && getSetting(settledKey(kind, c.key), 0)) continue;
           if (doneToday(c.key, kind)) continue;
