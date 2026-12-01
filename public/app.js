@@ -306,6 +306,9 @@ function quotaOf(u) {
   if (main) return { left: Math.max(0, main.limit - main.amount), limit: main.limit };
   const bal = wins.filter((w) => typeof w.balance === "number");
   if (bal.length) return { left: bal.reduce((a, w) => a + w.balance, 0), limit: null };
+  // 只有百分比的订阅不计入合计（单位不同），列表里显示剩余百分比
+  const pw = wins.filter((w) => typeof w.used === "number" && !w.aside);
+  if (pw.length) return { left: 0, limit: null, pctLeft: Math.max(0, 100 - Math.max(...pw.map((w) => w.used))) };
   const nums = wins.map((w) => parseFloat(String(w.display || "").replace(/,/g, ""))).filter((n) => isFinite(n));
   if (nums.length) return { left: nums.reduce((a, n) => a + n, 0), limit: null };
   return null;
@@ -329,7 +332,7 @@ function quotaPanel() {
     const w = q ? Math.max(2, Math.round(((q.limit || q.left) / max) * 100)) : 0;
     const fill = q && q.limit ? Math.round((q.left / q.limit) * 100) : 100;
     return `<div class="list-row">${plogo(p, 28)}<div style="min-width:0;flex:1">
-      <div class="row"><b class="ellipsis">${esc(p.name)}</b><span class="small muted ellipsis">${esc(chanName(c))}</span><span class="spacer"></span><span class="small mono">${q ? `${fmtQ(q.left)}${q.limit ? ` / ${fmtQ(q.limit)}` : ""}` : `<span class="muted">${err ? "查询失败" : "暂无数据"}</span>`}</span></div>
+      <div class="row"><b class="ellipsis">${esc(p.name)}</b><span class="small muted ellipsis">${esc(chanName(c))}</span><span class="spacer"></span><span class="small mono">${q ? (q.pctLeft != null ? `剩 ${Math.round(q.pctLeft)}%` : `${fmtQ(q.left)}${q.limit ? ` / ${fmtQ(q.limit)}` : ""}`) : `<span class="muted">${err ? "查询失败" : "暂无数据"}</span>`}</span>${c.guard?.exhaustedUntil > Date.now() ? ' <span class="tag bad">已用完</span>' : ""}</div>
       ${q ? `<div class="usage-bar" style="width:${w}%;margin-top:6px"><i style="width:${fill}%"></i></div>` : ""}
     </div></div>`;
   }).join("");
@@ -427,6 +430,8 @@ async function loadProviders() {
 
 function chanStatus(c) {
   if (!c.enabled) return { k: "off", label: "已停用", tag: "" };
+  if (c.signin?.expired) return { k: "bad", label: "需重新登录", tag: "bad" };
+  if (c.guard?.exhaustedUntil > Date.now()) return { k: "spent", label: "额度用完", tag: "bad" };
   if (c.guard?.coolUntil > Date.now()) return { k: "cool", label: `冷却 ${Math.ceil((c.guard.coolUntil - Date.now()) / 60000)} 分钟`, tag: "warn" };
   if (c.fail_count >= 3) return { k: "bad", label: "异常", tag: "bad" };
   return { k: "on", label: "正常", tag: "ok" };
@@ -436,7 +441,25 @@ function chanStatus(c) {
 // 优先取决定能不能用的那个窗口（非 aside，如 WorkBuddy 的 Total credits）；
 // 只有文字的窗口（如 Loomy 的每日积分、永久积分）逐个列出
 const fmtQ = (n) => (Math.round(n * 10) / 10).toLocaleString("zh-CN");
-const WIN_ZH = { "Credits": "套餐积分", "Extra credits": "额外积分", "Total credits": "总积分", "Add-on credits": "加油包" };
+const WIN_ZH = { "Credits": "套餐积分", "Extra credits": "额外积分", "Total credits": "总积分", "Add-on credits": "加油包", "Monthly credits": "每月积分", "Purchased credits": "购买积分", "Bonus credits": "赠送积分", "Requests": "请求次数", "Rate limit": "速率限制", "On-demand": "按需用量", "Total": "合计", "Free usage": "免费用量", "Extra usage": "额外用量", "AI Q&A": "AI 问答", "ACUs": "ACU 额度", "Free models": "免费模型", "This month via magpie": "本月经网关用量", "5-hour window": "5 小时窗口", "Weekly": "每周", "Daily": "每日", "Monthly": "每月", "Premium requests": "高级请求" };
+// 窗口名翻译，和服务端 quota.ts 的 winName 同一套
+function winName(n) {
+  if (!n) return "额度";
+  if (WIN_ZH[n]) return WIN_ZH[n];
+  let m;
+  if ((m = /^(\d+)[- ]?(hour|h)s?( window)?$/i.exec(n))) return `${m[1]} 小时窗口`;
+  if ((m = /^(\d+)[- ]?days?( window)?$/i.exec(n))) return `${m[1]} 天窗口`;
+  return n.replace(/^weekly/i, "每周").replace(/^daily/i, "每日").replace(/^monthly/i, "每月");
+}
+const unitZh = (u) => (!u || u === "credits" ? "" : u);
+const untilTxt = (t) => {
+  const ms = (typeof t === "number" ? (t < 1e11 ? t * 1000 : t) : Date.parse(t)) - Date.now();
+  if (!isFinite(ms)) return "";
+  if (ms <= 0) return "已到";
+  if (ms < 3600000) return `${Math.ceil(ms / 60000)} 分钟后`;
+  if (ms < 48 * 3600000) return `${Math.round(ms / 3600000)} 小时后`;
+  return new Date(t).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
 function usageSummary(u) {
   if (!u) return null;
   const wins = (u.windows || []).filter((w) => !/estimated|估算/i.test(w.name || ""));
@@ -446,17 +469,24 @@ function usageSummary(u) {
   if (main) {
     const left = Math.max(0, main.limit - main.amount);
     const pct = Math.min(100, Math.round((main.amount / main.limit) * 100));
-    return { text: `剩 ${fmtQ(left)} / ${fmtQ(main.limit)}${main.unit === "credits" ? "" : main.unit ? " " + main.unit : ""}`, pct, left, limit: main.limit, unit: main.unit === "credits" ? "" : main.unit || "", name: WIN_ZH[main.name] || main.name, title: wins.map((w) => `${WIN_ZH[w.name] || w.name}：${w.display || ""}`).join("\n") };
+    return { text: `剩 ${fmtQ(left)} / ${fmtQ(main.limit)}${unitZh(main.unit) ? " " + main.unit : ""}`, pct, left, limit: main.limit, unit: unitZh(main.unit), name: winName(main.name), reset: main.resetsAt, title: wins.map((w) => `${winName(w.name)}：${w.display || ""}`).join("\n") };
   }
-  const bal = wins.find((w) => typeof w.balance === "number");
-  if (bal) return { text: `余 ${fmtQ(bal.balance)} ${bal.unit || ""}`, pct: null };
+  const bal = wins.filter((w) => typeof w.balance === "number");
+  const walletLine = (w) => [winName(w.name), `${fmtQ(w.balance)}${unitZh(w.unit) ? " " + w.unit : ""}`];
+  // 只给百分比的窗口（Cursor / Copilot / Zed 这类订阅）：每个窗口一行「剩 x%」+ 进度条；同时有钱包的附在下面
+  const pw = wins.filter((w) => typeof w.used === "number");
+  if (pw.length && (pw.some((w) => !w.aside) || !bal.length)) return { pctRows: pw.map((w) => ({ name: winName(w.name), used: Math.round(w.used), display: w.display || "", reset: w.resetsAt, aside: !!w.aside })), extra: bal.map(walletLine), pct: null, text: pw.map((w) => `${winName(w.name)} ${Math.round(w.used)}%`).join(" · ") };
+  if (bal.length) {
+    if (bal.length === 1) return { text: `${fmtQ(bal[0].balance)}${unitZh(bal[0].unit) ? " " + bal[0].unit : ""}`, wallet: true, name: winName(bal[0].name), runsOut: bal[0].runsOutAt, runsOutN: bal[0].runsOut, pct: null };
+    return { lines: bal.map(walletLine), pct: null };
+  }
   const txt = wins.filter((w) => w.display);
   if (txt.length) {
     const short = (w) => (w.display || "").replace(/\s*credits?$/i, "");
-    return { text: txt.map((w) => `${(w.name || "").replace(/积分$/, "")} ${short(w)}`).join(" · "), lines: txt.map((w) => [WIN_ZH[w.name] || w.name, short(w)]), pct: null, title: txt.map((w) => `${w.name}：${w.display}`).join("\n") };
+    return { text: txt.map((w) => `${winName(w.name || "").replace(/积分$/, "")} ${short(w)}`).join(" · "), lines: txt.map((w) => [winName(w.name), short(w)]), pct: null, title: txt.map((w) => `${w.name}：${w.display}`).join("\n") };
   }
   if (u.balance) return { text: u.balance, pct: null };
-  if (u.plan) return { text: u.plan, pct: null };
+  if (u.plan) return { text: u.plan, pct: null, planOnly: true };
   return null;
 }
 
@@ -499,7 +529,8 @@ async function viewChannels() {
     h += `<section class="prov">
       <div class="prov-head">${plogo(p)}
         <div style="flex:1;min-width:0"><h3>${esc(p.name)} <span class="muted small" style="font-weight:500">${p.channels.length} 个账号</span></h3>
-        <div class="sub">${esc(p.vendor)}${p.custom ? ` · 调用时写「${esc(p.id)}/模型」` : ""}${p.checkin ? ` · 今日已签 <b>${signed}/${p.channels.filter((c) => c.enabled && c.checkin_enabled).length}</b>` : " · 无签到"}${p.usage ? " · 支持额度查询" : ""}</div></div>
+        <div class="sub">${esc(p.vendor)}${p.custom ? ` · 调用时写「${esc(p.id)}/模型」` : ""}${p.checkin ? ` · 今日已签 <b>${signed}/${p.channels.filter((c) => c.enabled && c.checkin_enabled).length}</b>` : ""}</div>${p.custom ? "" : capChips(p)}</div>
+        ${p.options?.length ? `<button class="btn" onclick="openPluginOptions('${p.id}')">${ic("settings")}插件选项</button>` : ""}
         ${p.custom ? `<button class="btn" onclick="openCustom(null,'${esc(p.id)}')">${ic("plus")}同组再加一个</button>` : p.single && p.channels.length ? "" : `<button class="btn" onclick="openAddAccount('${p.id}')">${ic("plus")}添加账号</button>`}
       </div>
       ${list.length ? `<div class="acc-grid">${list.map((c) => accCard(p, c)).join("")}</div>` : `<div class="empty"><b>${p.channels.length ? "没有符合筛选的账号" : "还没有添加账号"}</b>${p.channels.length ? "换个筛选条件试试" : esc(p.tip || "添加后即可聚合到网关")}</div>`}
@@ -508,17 +539,64 @@ async function viewChannels() {
   return h;
 }
 
+// 0.7.4：渠道能力标签（和上游插件声明的钩子一一对应）
+function capChips(p) {
+  const c = p.caps || {};
+  const chip = (on, t, tip) => `<span class="tag ${on ? "ok" : ""}" style="${on ? "" : "opacity:.55"}" title="${esc(tip)}">${on ? "" : "无"}${t}</span>`;
+  const kind = (m) => {
+    const t = `${m.label} ${m.raw || ""}`;
+    if (/短信|SMS/i.test(t)) return "短信";
+    if (/扫码|QR/i.test(t)) return "扫码";
+    if (/设备码|device code/i.test(t)) return "设备码";
+    if (/Cookie|粘贴|Paste|导入|Import|凭据|凭证|token|JSON/i.test(t) && !/API ?Key/i.test(t)) return "粘贴凭据";
+    if (m.type === "api") return m.keyless ? "免登录" : "Key";
+    if (/密码|password/i.test(t)) return "账号密码";
+    return "网页";
+  };
+  const types = [...new Set((p.methods || []).map(kind))];
+  return `<div class="row wrap" style="gap:4px;margin-top:6px">
+    ${chip(p.usage, "额度查询", p.usage ? "卡片显示余额 / 额度，推送里附余额" : "上游插件没有余额 / 额度接口")}
+    ${chip(p.checkin, "每日签到", p.checkin ? "进入每日签到流程" : "上游没有签到")}
+    ${c.refresh ? chip(true, "自动续期", c.keepAlive ? "令牌到期前由网关自动续期（含后台保活）" : "使用时续期") : ""}
+    ${c.models ? chip(true, "实时模型", "模型列表按账号从上游获取") : ""}
+    ${c.maxConcurrency ? `<span class="tag" title="插件声明的单账号并发上限">并发 ≤${c.maxConcurrency}</span>` : ""}
+    <span class="tag" title="可用的登录方式">登录：${esc(types.join(" / ") || "—")}</span>
+  </div>`;
+}
+function openPluginOptions(pid) {
+  const p = provOf(pid);
+  modal(`插件选项 · ${esc(p.name)}`, (p.options || []).map((o) => `<div class="field"><label class="check"><input type="checkbox" data-opt="${esc(o.key)}" ${o.value ? "checked" : ""} />${esc(o.label)}${o.value !== o.default ? ' <span class="tag warn">已改</span>' : ""}</label>${o.description ? `<div class="help">${esc(o.description)}</div>` : ""}</div>`).join("") + `<div class="small muted">选项由上游插件提供，保存后该平台的模型列表会重新获取。</div>`,
+    `<button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="po-save">保存</button>`);
+  $("#po-save").onclick = async () => {
+    try {
+      for (const el of document.querySelectorAll("[data-opt]")) {
+        const o = p.options.find((x) => x.key === el.dataset.opt);
+        if (!o || o.value === el.checked) continue;
+        if (el.checked && o.confirm && !(await confirmBox(o.label, o.confirm, "开启"))) continue;
+        await api("/api/plugin-options", { provider: pid, key: o.key, value: el.checked });
+      }
+      closeModal();
+      toast("插件选项已保存");
+      render();
+    } catch (e) { fail(e); }
+  };
+}
+
 // 卡片上的额度：单独一行，大字显示「剩余 / 总额度」，不再截断
 function quotaBlock(u, c) {
   const when = u && c.usage_at ? ` · ${esc(ago(c.usage_at))}` : "";
-  if (!u) return `<div class="acc-quota"><div class="k">额度${when}</div><div class="muted">${c.enabled ? "查询中…" : "未查询"}</div></div>`;
-  if (u.err) return `<div class="acc-quota"><div class="k">额度${when}</div><div class="muted" title="${esc(u.err)}">查询失败，点「额度详情」重试</div></div>`;
+  const ex = c.guard?.exhaustedUntil > Date.now() ? `<div class="q-sub" style="color:var(--bad,#dc2626)">${esc(c.guard.exhaustedWhy || "额度已用完")} · 已暂停派单，${esc(untilTxt(new Date(c.guard.exhaustedUntil).toISOString()))}恢复 <a href="#" onclick="event.preventDefault();updateChan('${esc(c.key)}',{uncool:true})">解除</a></div>` : "";
+  if (!u) return `<div class="acc-quota"><div class="k">额度${when}</div><div class="muted">${c.enabled ? "查询中…" : "未查询"}</div>${ex}</div>`;
+  if (u.err) return `<div class="acc-quota"><div class="k">额度${when}</div><div class="muted" title="${esc(u.err)}">查询失败，点「额度详情」重试</div>${ex}</div>`;
   let body;
-  if (u.left != null) body = `<div class="q-num"><b>${fmtQ(u.left)}</b><span> / ${fmtQ(u.limit)}${u.unit ? " " + esc(u.unit) : ""}</span></div><div class="q-sub">剩余 / 总额度 · 已用 ${u.pct}%${u.name ? ` · ${esc(u.name)}` : ""}</div><div class="usage-bar" style="height:8px"><i style="width:${100 - u.pct}%"></i></div>`;
+  const reset = (t) => (t ? ` · ${esc(untilTxt(t))}重置` : "");
+  if (u.left != null) body = `<div class="q-num"><b>${fmtQ(u.left)}</b><span> / ${fmtQ(u.limit)}${u.unit ? " " + esc(u.unit) : ""}</span></div><div class="q-sub">剩余 / 总额度 · 已用 ${u.pct}%${u.name ? ` · ${esc(u.name)}` : ""}${reset(u.reset)}</div><div class="usage-bar" style="height:8px"><i style="width:${100 - u.pct}%"></i></div>`;
+  else if (u.pctRows) body = u.pctRows.map((r) => `<div class="q-row"><span>${esc(r.name)}${r.aside ? '<span class="muted small">（参考）</span>' : ""}</span><b>剩 ${Math.max(0, 100 - r.used)}%</b></div>${r.display || r.reset ? `<div class="q-sub">${esc(r.display)}${r.reset ? `${r.display ? " · " : ""}${esc(untilTxt(r.reset))}重置` : ""}</div>` : ""}<div class="usage-bar" style="height:6px;margin-bottom:6px"><i style="width:${Math.max(0, 100 - Math.min(100, r.used))}%"></i></div>`).join("") + (u.extra || []).map((l) => `<div class="q-row"><span>${esc(l[0])}</span><b>${esc(l[1])}</b></div>`).join("");
+  else if (u.wallet) body = `<div class="q-num"><b>${esc(u.text)}</b></div><div class="q-sub">钱包余额${u.name && u.name !== "额度" ? ` · ${esc(u.name)}` : ""}${u.runsOut ? ` · ${u.runsOutN ? fmtQ(u.runsOutN) + " " : ""}${esc(untilTxt(u.runsOut))}到期` : ""}</div>`;
   else if (u.lines) body = u.lines.map((l) => `<div class="q-row"><span>${esc(l[0])}</span><b>${esc(l[1])}</b></div>`).join("");
-  else body = `<div class="q-num"><b>${esc(u.text)}</b></div>`;
+  else body = `<div class="q-num"><b>${esc(u.text)}</b></div>${u.planOnly ? '<div class="q-sub">上游只报告套餐，没有余额数值</div>' : ""}`;
   const fc = c.forecast ? `<div class="q-sub" style="color:var(--warn,#d97706)">${esc(c.forecast)}（按最近 7 天用量）</div>` : "";
-  return `<div class="acc-quota"><div class="k">额度${when}</div>${body}${fc}</div>`;
+  return `<div class="acc-quota"><div class="k">额度${when}</div>${body}${fc}${ex}</div>`;
 }
 
 function accCard(p, c) {
@@ -538,6 +616,7 @@ function accCard(p, c) {
       ${p.custom ? `<div><div class="k">最近调用</div><div class="v">${esc(ago(c.last_used_at))}</div></div>` : ""}
     </div>
     ${!p.custom && p.usage ? quotaBlock(u, c) : ""}
+    ${!p.custom && c.signin?.renews ? `<div class="small muted" style="margin:-2px 0 6px">${ic("refresh")} 自动续期${c.signin.expires ? ` · 令牌${c.signin.expires > Date.now() ? " " + esc(untilTxt(new Date(c.signin.expires).toISOString())) + "到期" : "已过期，待续期"}` : ""}${c.signin.lastRenew ? ` · 上次${c.signin.lastRenew.ok ? "续期成功" : "续期失败"} ${esc(ago(c.signin.lastRenew.at))}` : ""}${c.signin.failing && !c.signin.failing.gone ? ` · 已连续失败 ${c.signin.failing.n} 次` : ""}</div>` : ""}
     ${c.last_error && c.fail_count ? `<div class="acc-err">${ic("alert")} ${esc(c.last_error)}</div>` : ""}
     <div class="acc-actions">
       <button class="btn sm" onclick="testChan('${esc(c.key)}',this)">${ic("play")}测试</button>
@@ -597,10 +676,20 @@ async function usageChan(key, btn) {
 }
 function usageDetail(u) {
   let h = "";
-  if (u.plan || u.user) h += `<div class="row wrap" style="margin-bottom:12px">${u.plan ? `<span class="tag brand">${esc(u.plan)}</span>` : ""}${u.user ? `<span class="tag">${esc(u.user)}</span>` : ""}${u.until ? `<span class="tag">到期 ${esc(u.until.slice(0, 10))}</span>` : ""}${u.balance ? `<span class="tag ok">余额 ${esc(u.balance)}</span>` : ""}</div>`;
+  const tags = [];
+  if (u.plan) tags.push(`<span class="tag brand">${esc(u.plan)}</span>`);
+  if (u.user) tags.push(`<span class="tag">${esc(u.user)}</span>`);
+  if (u.until) tags.push(`<span class="tag">到期 ${esc(String(u.until).slice(0, 10))}</span>`);
+  if (u.renew) tags.push(`<span class="tag">${u.renew === "auto" ? "自动续费" : "不续费"}</span>`);
+  if (u.balance) tags.push(`<span class="tag ok">余额 ${esc(u.balance)}</span>`);
+  if (u.resets?.count) tags.push(`<span class="tag">可用重置 ${u.resets.count} 次${u.resets.until ? "（" + esc(String(u.resets.until).slice(0, 10)) + " 前）" : ""}</span>`);
+  if (u.signIn === "expired") tags.push(`<span class="tag bad">需重新登录</span>`);
+  if (tags.length) h += `<div class="row wrap" style="margin-bottom:12px">${tags.join("")}</div>`;
   for (const w of u.windows || []) {
     const pct = typeof w.used === "number" ? Math.min(100, Math.round(w.used)) : null;
-    h += `<div style="margin-bottom:12px"><div class="row"><b>${esc(WIN_ZH[w.name] || w.name || "额度")}</b><span class="spacer"></span><span class="small">${esc(typeof w.limit === "number" && w.limit > 0 && typeof w.amount === "number" ? `已用 ${fmtQ(w.amount)} · 剩 ${fmtQ(Math.max(0, w.limit - w.amount))} / ${fmtQ(w.limit)}` : w.display || (pct != null ? pct + "%" : w.balance != null ? w.balance + " " + (w.unit || "") : ""))}</span></div>${pct != null ? `<div class="usage-bar" style="height:8px"><i style="width:${pct}%"></i></div>` : ""}${w.resetsAt ? `<div class="small muted">重置：${esc(new Date(w.resetsAt).toLocaleString("zh-CN"))}</div>` : ""}${w.runsOutAt ? `<div class="small muted">最早一批到期：${esc(new Date(w.runsOutAt).toLocaleString("zh-CN"))}</div>` : ""}</div>`;
+    const val = typeof w.limit === "number" && w.limit > 0 && typeof w.amount === "number" ? `已用 ${fmtQ(w.amount)} · 剩 ${fmtQ(Math.max(0, w.limit - w.amount))} / ${fmtQ(w.limit)}${unitZh(w.unit) ? " " + w.unit : ""}` : typeof w.balance === "number" ? `余额 ${fmtQ(w.balance)} ${unitZh(w.unit)}` : w.display || (pct != null ? `已用 ${pct}%` : "");
+    const extra = [w.display && val !== w.display ? w.display : "", w.aside ? "参考项（不影响能否使用）" : "", w.model || w.pool || w.family ? `适用：${w.pool || w.family || w.model}` : ""].filter(Boolean).join(" · ");
+    h += `<div style="margin-bottom:12px"><div class="row"><b>${esc(winName(w.name))}</b><span class="spacer"></span><span class="small">${esc(val)}</span></div>${extra ? `<div class="small muted">${esc(extra)}</div>` : ""}${pct != null ? `<div class="usage-bar" style="height:8px"><i style="width:${pct}%"></i></div>` : ""}${w.resetsAt ? `<div class="small muted">重置：${esc(new Date(w.resetsAt).toLocaleString("zh-CN"))}（${esc(untilTxt(w.resetsAt))}）</div>` : ""}${w.runsOutAt ? `<div class="small muted">最早一批${w.runsOut ? " " + fmtQ(w.runsOut) : ""}到期：${esc(new Date(w.runsOutAt).toLocaleString("zh-CN"))}</div>` : ""}</div>`;
   }
   if (u.error) h += `<div class="callout bad">${esc(u.error)}</div>`;
   return h || `<div class="empty">没有额度信息</div>`;
@@ -745,16 +834,34 @@ function startSignIn(pid, idx) {
   const fields = [...(m.prompts || [])];
   if (m.type === "api" && !m.keyless) fields.push({ key: "key", message: "API Key", placeholder: m.placeholder || "" });
   if (fields.length) {
-    modal(`${esc(p.name)} · ${esc(m.label)}`, fields.map((f) => `<div class="field"><label>${esc(f.message || f.key)}</label>${f.type === "select" && f.options ? `<select class="input" data-k="${esc(f.key)}">${f.options.map((o) => `<option value="${esc(o.value ?? o)}">${esc(o.label ?? o)}</option>`).join("")}</select>` : `<input class="input" data-k="${esc(f.key)}" placeholder="${esc(f.placeholder || "")}" ${/key|token|session|密/i.test(f.key + f.message) ? 'type="password" autocomplete="off"' : ""} />`}</div>`).join("") + `<div class="small muted">信息只发给你自己的服务器，用于向该平台登录。</div>`,
+    const input = (f) => {
+      if (f.type === "select" && f.options) return `<select class="input" data-k="${esc(f.key)}" onchange="siShow()">${f.options.map((o) => `<option value="${esc(o.value ?? o)}" title="${esc(o.hint || "")}">${esc(o.label ?? o)}${o.hint ? "（" + esc(o.hint) + "）" : ""}</option>`).join("")}</select>`;
+      if (f.file) return `<textarea class="input" data-k="${esc(f.key)}" rows="5" style="font-family:var(--mono);font-size:12px" placeholder="把文件内容（JSON）整段粘贴进来；也可以填服务器上的文件路径"></textarea>`;
+      return `<input class="input" data-k="${esc(f.key)}" placeholder="${esc(f.placeholder || "")}" ${/key|token|session|cookie|password|密/i.test(f.key + (f.message || "")) ? 'type="password" autocomplete="off"' : ""} />`;
+    };
+    modal(`${esc(p.name)} · ${esc(m.label)}`, fields.map((f) => `<div class="field" data-f="${esc(f.key)}"${f.showWhen ? ` data-when="${esc(JSON.stringify(f.showWhen))}"` : ""}><label>${esc(f.message || f.key)}</label>${input(f)}</div>`).join("") + `<div class="small muted">信息只发给你自己的服务器，用于向该平台登录。</div>`,
       `<button class="btn" onclick="openAddAccount('${pid}')">← 返回</button><button class="btn primary" id="si-go">下一步</button>`);
+    siShow();
     $("#si-go").onclick = () => {
       const inputs = {};
-      document.querySelectorAll("[data-k]").forEach((el) => (inputs[el.dataset.k] = el.value.trim()));
+      document.querySelectorAll("[data-k]").forEach((el) => {
+        if (el.closest("[data-f]")?.style.display === "none") return;
+        inputs[el.dataset.k] = el.value.trim();
+      });
       runSignIn(pid, idx, inputs);
     };
     return;
   }
   runSignIn(pid, idx, {});
+}
+// 有条件的输入项（插件 prompt.condition）：按前面下拉框的选择显示 / 隐藏
+function siShow() {
+  document.querySelectorAll("[data-when]").forEach((el) => {
+    let w;
+    try { w = JSON.parse(el.dataset.when); } catch { return; }
+    const sel = document.querySelector(`[data-k="${CSS.escape(w.key)}"]`);
+    el.style.display = sel && w.values.map(String).includes(sel.value) ? "" : "none";
+  });
 }
 
 async function runSignIn(pid, idx, inputs) {
@@ -1676,6 +1783,7 @@ async function domainCards() {
     <div class="card card-pad" data-form="plus">
       <div class="row" style="margin-bottom:12px">${ic("bell")}<h3 style="font-size:16px">余额预警</h3></div>
       <div class="field"><label>额度低于多少百分比时在推送里提醒</label><input class="input" id="pl-low" type="number" min="0" max="90" value="${cfg.lowPct ?? 10}" style="max-width:160px" /><div class="help">0 = 不提醒。套餐、登录 3 天内到期也会提醒</div></div>
+      <div class="field"><label class="row" style="gap:8px"><input type="checkbox" id="pl-skip" ${cfg.skipExhausted === false ? "" : "checked"} />额度用完的账号暂停派单</label><div class="help">额度读数显示用完，或上游返回 402 / 额度不足时，该账号排到最后只作后备；到重置时间或额度回升后自动恢复（账号「设置」里可手动解除）。账号刚用完时会推送一次</div></div>
       <div class="row"><span class="spacer"></span><span class="dirty-hint">有未保存的修改</span><button class="btn primary" onclick="saveLow(this)">保存</button></div>
     </div>`;
 }
@@ -1684,5 +1792,5 @@ async function setPrimary(h) {
   render();
 }
 async function saveLow(btn) {
-  await busy(btn, () => api("/api/plus/config", { lowPct: Number($("#pl-low").value) || 0 })).then(() => { toast("已保存"); $(".card.dirty")?.classList.remove("dirty"); }).catch(fail);
+  await busy(btn, () => api("/api/plus/config", { lowPct: Number($("#pl-low").value) || 0, skipExhausted: $("#pl-skip").checked })).then(() => { toast("已保存"); $(".card.dirty")?.classList.remove("dirty"); }).catch(fail);
 }

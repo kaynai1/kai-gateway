@@ -1,11 +1,12 @@
 // 插件宿主：按 OpenCode 插件约定加载 magpie-community/plugins 里的渠道插件，
 // 提供 client.auth.set / getAuth（按账号隔离）、config / provider.models / auth.loader / usage / checkin。
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DATA_DIR, accountsOf, authFile, freshKey, providerOf, type AuthInfo } from "./store";
-import { db, ensureChannel } from "./db";
+import { db, ensureChannel, getSetting, setSetting } from "./db";
 import { PROVIDER_ZH, errZh, methodHidden, methodZh } from "./i18n";
 
 type Hooks = Record<string, any>;
@@ -90,11 +91,15 @@ export async function loadPlugins(file = join(import.meta.dir, "..", "plugins.js
     serverUrl: new URL("http://127.0.0.1:4096"),
     $: (globalThis as any).Bun?.$,
     magpie: {
-      option: (_p: string, _k: string) => undefined,
-      options: () => ({}),
-      load: () => {},
-      usage: () => {},
-      account: (id: string) => scope.getStore()?.key ?? id,
+      // 0.7.4：插件选项（auth.options 声明的开关），在渠道页「插件选项」里改
+      option: (p: string, k: string) => optionValues(p)[k] === true,
+      options: (p: string) => optionValues(p),
+      load: () => 0,
+      usage: (p: string, call: any) => reportUsage(p, call),
+      account: (id: string) => {
+        const s = scope.getStore();
+        return s && s.provider === id ? s.key : id;
+      },
     },
   };
   for (const p of list) {
@@ -144,10 +149,117 @@ export function providers(): string[] {
   return [...ids];
 }
 
+// magpie 的多语言字段（labels / messages / hints：{zh: "…"}）取中文
+function zhOf(v: any, base?: string): string | undefined {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const t = v["zh"] ?? v["zh-CN"] ?? v["zh-Hans"] ?? v["zh-cn"];
+    if (typeof t === "string" && t.trim()) return t;
+  }
+  return base;
+}
+// 要求填「文件路径」的输入（SAP 凭据文件、CPA 账号 JSON）：网页里可以直接粘贴文件内容，服务器存成文件后把路径交给插件
+const isFilePrompt = (x: any) => /(^|_)(path|file)$|credentialFile|filePath/i.test(String(x?.key ?? "")) || /^path to|文件路径|credential file/i.test(String(x?.message ?? ""));
+// prompt.condition 是函数，传不到网页：按前面的下拉选项逐个试，算出「选了哪些值才显示」
+function showWhenOf(x: any, all: any[]) {
+  if (typeof x?.condition !== "function") return undefined;
+  for (const sel of all) {
+    if (sel === x || sel.type !== "select" || !Array.isArray(sel.options)) continue;
+    const vals = sel.options.map((o: any) => (o && typeof o === "object" ? o.value : o));
+    const ok = vals.filter((v: any) => {
+      try {
+        return !!x.condition({ [sel.key]: v });
+      } catch {
+        return false;
+      }
+    });
+    if (ok.length && ok.length < vals.length) return { key: sel.key, values: ok };
+  }
+  return undefined;
+}
+function promptView(x: any, all: any[]) {
+  return {
+    key: x.key,
+    message: zhOf(x.messages, x.message),
+    type: x.type,
+    placeholder: x.placeholder,
+    file: isFilePrompt(x),
+    showWhen: showWhenOf(x, all),
+    options: Array.isArray(x.options) ? x.options.map((o: any) => (o && typeof o === "object" ? { value: o.value, label: zhOf(o.labels, o.label), hint: zhOf(o.hints, o.hint) } : o)) : undefined,
+  };
+}
+
+// ---- 插件选项（magpie auth.options + input.magpie.option）----
+const OPTION_KEY = /^[A-Za-z0-9_.:-]{1,80}$/;
+export function optionsOf(provider: string) {
+  const a = authHook(provider);
+  if (!Array.isArray(a?.options)) return [];
+  const own = getSetting<Record<string, Record<string, boolean>>>("plugin_opts", {})[provider] ?? {};
+  const out: { key: string; label: string; description: string; default: boolean; confirm: string; value: boolean }[] = [];
+  for (const o of a.options) {
+    if (!o || typeof o !== "object" || typeof o.key !== "string" || !OPTION_KEY.test(o.key) || out.some((x) => x.key === o.key)) continue;
+    const label = zhOf(o.labels, o.label);
+    if (!label) continue;
+    const dflt = o.default === true;
+    out.push({ key: o.key, label, description: zhOf(o.descriptions, o.description) ?? "", default: dflt, confirm: zhOf(o.confirms, o.confirm) ?? "", value: typeof own[o.key] === "boolean" ? own[o.key] : dflt });
+  }
+  return out;
+}
+function optionValues(provider: string): Record<string, boolean> {
+  return Object.fromEntries(optionsOf(provider).map((o) => [o.key, o.value]));
+}
+export function setPluginOption(provider: string, key: string, on: boolean) {
+  if (!optionsOf(provider).some((o) => o.key === key)) throw new Error("这个渠道没有该选项");
+  const all = getSetting<Record<string, Record<string, boolean>>>("plugin_opts", {});
+  all[provider] = { ...(all[provider] ?? {}), [key]: !!on };
+  setSetting("plugin_opts", all);
+  // 选项多半影响模型列表 / 请求方式：丢掉该渠道的缓存
+  for (const k of accountsOf(provider)) {
+    modelCache.delete(k);
+    loaderCache.delete(k);
+  }
+}
+
+// 插件自己发出的请求（Devin 缓存保活等）记进请求日志，用量统计里能看到
+function reportUsage(provider: string, call: any) {
+  if (typeof provider !== "string" || !provider || !call || typeof call !== "object") return;
+  const n = (v: any) => (typeof v === "number" && isFinite(v) && v > 0 ? Math.round(v) : 0);
+  const s = scope.getStore();
+  const key = typeof call.account === "string" && (call.account === provider || call.account.startsWith(provider + "#")) ? call.account : s && s.provider === provider ? s.key : provider;
+  try {
+    db.query(
+      `INSERT INTO logs (at, token_id, token_name, channel, provider, model, endpoint, stream, status, prompt_tokens, completion_tokens, cached_tokens, latency_ms, ip, error, retries) VALUES (?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, '', ?, 0)`,
+    ).run(Date.now(), "（插件自发）", key, provider, String(call.model ?? "").slice(0, 200), "plugin:" + String(call.kind ?? "call").slice(0, 40), Math.min(999, n(call.status)) || 200, n(call.input), n(call.output), n(call.cacheRead), n(call.ms), call.error ? String(call.error).slice(0, 500) : null);
+  } catch {}
+}
+
+// 渠道能力一览（给后台「能力」标签和对照表用）
+export function capabilities(id: string) {
+  const a = authHook(id);
+  const ph = providerHook(id);
+  const pl = plugins.find((p) => p.hooks.auth?.provider === id);
+  return {
+    usage: typeof a?.usage === "function",
+    checkin: typeof a?.checkin === "function",
+    refresh: typeof a?.refresh === "function",
+    keepAlive: typeof a?.refresh === "function" && a?.keepAlive !== false,
+    models: typeof ph?.models === "function",
+    calls: typeof a?.calls === "function",
+    chatHeaders: typeof pl?.hooks["chat.headers"] === "function",
+    options: Array.isArray(a?.options) ? a.options.length : 0,
+    maxConcurrency: Number(a?.maxConcurrency) > 0 ? Number(a.maxConcurrency) : 0,
+    methods: (a?.methods ?? []).map((m: any) => ({ type: m.type, label: zhOf(m.labels, undefined) ?? methodZh(m.label ?? m.type), hidden: methodHidden(m.label ?? "") })),
+  };
+}
+export function declaredConcurrency(provider: string): number | undefined {
+  const n = Number(authHook(provider)?.maxConcurrency);
+  return n > 0 ? n : undefined;
+}
+
 export function providerMeta(id: string) {
   const a = authHook(id);
   const cfg = config.provider?.[id];
   const zh = PROVIDER_ZH[id];
+  const caps = capabilities(id);
   return {
     id,
     name: zh?.name ?? cfg?.name ?? id,
@@ -157,18 +269,20 @@ export function providerMeta(id: string) {
     tip: zh?.tip ?? "",
     icon: typeof a?.icon === "string" ? a.icon : "",
     single: !!a?.single,
-    checkin: typeof a?.checkin === "function",
-    usage: typeof a?.usage === "function",
+    checkin: caps.checkin,
+    usage: caps.usage,
+    caps: { refresh: caps.refresh, keepAlive: caps.keepAlive, models: caps.models, calls: caps.calls, chatHeaders: caps.chatHeaders, maxConcurrency: caps.maxConcurrency },
+    options: optionsOf(id),
     methods: (a?.methods ?? [])
       .map((m: any, i: number) => ({
         index: i,
         type: m.type,
-        label: methodZh(m.label ?? m.type),
+        label: zhOf(m.labels, undefined) ?? methodZh(m.label ?? m.type),
         raw: m.label,
         hidden: methodHidden(m.label ?? ""),
         keyless: !!m.keyless,
         placeholder: m.placeholder,
-        prompts: (m.prompts ?? []).map((x: any) => ({ key: x.key, message: x.message, type: x.type, placeholder: x.placeholder, options: x.options })),
+        prompts: (m.prompts ?? []).map((x: any) => promptView(x, m.prompts ?? [])),
       }))
       .filter((m: any) => !m.hidden),
     accounts: accountsOf(id),
@@ -223,6 +337,7 @@ export async function providerInfo(key: string, force = false) {
     return info;
   }
   try {
+    await fresh(key);
     const given = JSON.parse(JSON.stringify(info));
     const next = await inScope(key, () => ph.models(given, { auth: authFile.read()[key] }));
     const models = Object.fromEntries(Object.entries<any>(next ?? {}).map(([k, m]) => [k, { ...m, id: k, providerID: id }]));
@@ -236,6 +351,7 @@ export async function providerInfo(key: string, force = false) {
 }
 
 export async function loaderFor(key: string): Promise<{ baseURL: string; apiKey: string; headers: Record<string, string>; fetch: typeof fetch }> {
+  await fresh(key); // 0.7.4：令牌快到期先续期（续期后会丢掉旧的 loader 缓存）
   if (loaderCache.has(key)) return loaderCache.get(key);
   const a = authHook(providerOf(key));
   const stored = authFile.read()[key];
@@ -261,9 +377,43 @@ export async function loaderFor(key: string): Promise<{ baseURL: string; apiKey:
 export async function usageOf(key: string) {
   const a = authHook(providerOf(key));
   if (typeof a?.usage !== "function") return null;
+  await fresh(key);
   const info = await providerInfo(key);
-  const u = await inScope(key, () => a.usage(() => authCopy(key), JSON.parse(JSON.stringify(info)), { signal: AbortSignal.timeout(20000) }));
-  if (u && typeof u === "object" && (u as any).error) (u as any).error = errZh((u as any).error);
+  const raw = await inScope(key, () => a.usage(() => authCopy(key), JSON.parse(JSON.stringify(info)), { signal: AbortSignal.timeout(20000) }));
+  const u = normUsage(raw);
+  if (u.error) u.error = errZh(u.error);
+  if (u.signIn === "expired") markExpired(key, u.error || "额度查询时平台要求重新登录");
+  else if (!u.error) clearExpired(key);
+  return u;
+}
+
+// 和 magpie host.js 的 usageOf 同一套整理：时间统一成 ISO，used 没给就是「不知道」（null）而不是 0%；
+// 只给 amount/limit 的窗口按数量算出已用百分比；只给百分比和 limit 的窗口补出 amount
+const isoOf = (v: any) => {
+  if (v === undefined || v === null || v === "") return undefined;
+  const d = new Date(typeof v === "number" && v < 1e11 ? v * 1000 : v);
+  return isNaN(d.getTime()) ? undefined : d.toISOString();
+};
+const finite = (v: any) => typeof v === "number" && isFinite(v);
+export function normUsage(raw: any): any {
+  const u: any = raw && typeof raw === "object" ? { ...raw } : {};
+  for (const k of ["until"]) if (k in u) u[k] = isoOf(u[k]);
+  if (u.balance !== undefined && typeof u.balance !== "string") u.balance = finite(u.balance) ? String(u.balance) : undefined;
+  if (u.signIn && !["expired", "kept", "renewed"].includes(u.signIn)) delete u.signIn;
+  if (u.error !== undefined && typeof u.error !== "string") u.error = String(u.error?.message ?? u.error);
+  u.windows = (Array.isArray(u.windows) ? u.windows : []).filter((w: any) => w && typeof w === "object").map((w0: any) => {
+    const w: any = { ...w0 };
+    if (typeof w.name !== "string") w.name = String(w.name ?? "");
+    for (const k of ["resetsAt", "runsOutAt"]) if (k in w) w[k] = isoOf(w[k]);
+    if (!w.resetsAt && finite(w.resetSecs) && w.resetSecs > 0) w.resetsAt = new Date(Date.now() + w.resetSecs * 1000).toISOString();
+    w.used = finite(w.used) ? Math.max(0, w.used) : null;
+    w.balance = finite(w.balance) ? Math.max(0, w.balance) : null;
+    for (const k of ["amount", "limit", "runsOut"]) if (k in w && !finite(w[k])) delete w[k];
+    if (w.used === null && finite(w.amount) && finite(w.limit) && w.amount > 0 && w.limit > 0) w.used = (w.amount / w.limit) * 100;
+    if (!finite(w.amount) && finite(w.limit) && w.limit > 0 && w.used !== null) w.amount = (w.limit * w.used) / 100;
+    w.aside = !!w.aside;
+    return w;
+  });
   return u;
 }
 
@@ -272,6 +422,7 @@ export async function checkinOf(key: string): Promise<{ outcome: string; credit?
   const a = authHook(providerOf(key));
   if (typeof a?.checkin !== "function") return { outcome: "ineligible", message: "该渠道插件没有签到功能" };
   try {
+    await fresh(key);
     const info = await providerInfo(key);
     // 单个账号最多等 2 分钟，避免一个插件卡住整轮签到
     let timer: any;
@@ -280,6 +431,8 @@ export async function checkinOf(key: string): Promise<{ outcome: string; credit?
         inScope(key, () => a.checkin(() => authCopy(key), JSON.parse(JSON.stringify(info)))),
         new Promise((_, no) => (timer = setTimeout(() => no(new Error("签到超时（2 分钟无响应）")), 120000))),
       ]).finally(() => clearTimeout(timer))) ?? {};
+    const t = typeof (r as any).until === "number" ? (r as any).until : typeof (r as any).until === "string" ? Date.parse((r as any).until) : NaN;
+    (r as any).until = Number.isFinite(t) && t > 0 ? new Date(t).toISOString() : undefined;
     if (!OUTCOMES.includes((r as any).outcome)) return { outcome: "failed", message: `插件返回 ${JSON.stringify((r as any).outcome)}: ${(r as any).message ?? ""}` };
     return { ...(r as any), ...((r as any).message ? { message: errZh(String((r as any).message)) } : {}) };
   } catch (e: any) {
@@ -302,6 +455,142 @@ export function invalidateAccount(key: string) {
   loaderCache.delete(key);
 }
 
+// ---- 0.7.4 令牌续期（magpie 的 auth.refresh / refreshLead / keepAlive）----
+// 插件把「续期」交给宿主：OAuth 凭据的 expires 前 refreshLead（默认 5 分钟）由宿主调 auth.refresh，
+// 每个账号同一时间只续一次；失败按 30 秒起翻倍退避（最多 30 分钟）；插件说 signIn: "expired" 就标记需要重新登录、不再重试。
+// 请求、模型列表、额度、签到前都会先检查；后台每分钟再扫一遍（keepSignedInAll），没人用的账号也不会过期。
+const RENEW_LEAD = 5 * 60 * 1000;
+const RENEW_WAIT = 15 * 1000;
+const RENEW_RETRY = 30 * 1000;
+const RENEW_RETRY_MOST = 30 * 60 * 1000;
+const renewing = new Map<string, Promise<void>>();
+const unrenewed = new Map<string, { at: number; secret: string; gone: boolean; error: string; n: number }>();
+const renewLog = new Map<string, { at: number; ok: boolean; error?: string }>();
+const expired = new Map<string, string>();
+const secretOf = (a: any) => JSON.stringify([a?.access ?? "", a?.refresh ?? "", a?.key ?? ""]);
+const retryAfter = (n: number) => Math.min(RENEW_RETRY * 2 ** Math.max(0, Math.min(n, 20) - 1), RENEW_RETRY_MOST);
+function leadOf(a: any) {
+  const v = a?.refreshLead;
+  return Number.isFinite(v) && v >= 0 ? Math.min(v, 24 * 3600e3) : RENEW_LEAD;
+}
+function renewAt(a: any, stored: any) {
+  if (typeof a?.refresh !== "function" || stored?.type !== "oauth") return 0;
+  const exp = Number(stored.expires);
+  return Number.isFinite(exp) && exp > 0 ? Math.max(1, exp - leadOf(a)) : 0;
+}
+function markExpired(key: string, why: string) {
+  expired.set(key, why);
+  try {
+    db.query("UPDATE channels SET last_error = ?, last_error_at = ?, fail_count = MAX(fail_count, 2) WHERE key = ?").run(("登录已失效，需要重新登录：" + why).slice(0, 300), Date.now(), key);
+  } catch {}
+}
+function clearExpired(key: string) {
+  expired.delete(key);
+}
+export function signInState(key: string) {
+  const a = authHook(providerOf(key));
+  const stored = authFile.read()[key];
+  const at = renewAt(a, stored);
+  const f = unrenewed.get(key);
+  const l = renewLog.get(key);
+  return {
+    renews: !!at,
+    expires: stored?.type === "oauth" && Number(stored.expires) > 0 ? Number(stored.expires) : null,
+    renewAt: at || null,
+    lastRenew: l ?? null,
+    failing: f && f.secret === secretOf(stored) ? { n: f.n, error: f.error, gone: f.gone, retryAt: f.gone ? null : f.at + retryAfter(f.n) } : null,
+    expired: expired.get(key) ?? null,
+  };
+}
+function renewal(key: string): Promise<void> | null {
+  const a = authHook(providerOf(key));
+  const stored = authFile.read()[key];
+  const at = renewAt(a, stored);
+  if (!at || Date.now() < at) return null;
+  const r0 = renewing.get(key);
+  if (r0) return r0;
+  const f = unrenewed.get(key);
+  if (f && f.secret === secretOf(stored) && (f.gone || Date.now() - f.at < retryAfter(f.n))) return null;
+  const r = renew(key, a).finally(() => renewing.delete(key));
+  renewing.set(key, r);
+  return r;
+}
+async function renew(key: string, a: any) {
+  const was = authFile.read()[key];
+  if (!renewAt(a, was) || Date.now() < renewAt(a, was)) return;
+  const id = providerOf(key);
+  const fail = (gone: boolean, error: string) => {
+    const f = unrenewed.get(key);
+    const secret = secretOf(was);
+    unrenewed.set(key, { at: Date.now(), secret, gone, error, n: f && f.secret === secret ? f.n + 1 : 1 });
+    renewLog.set(key, { at: Date.now(), ok: false, error });
+    log(`${key}: auth.refresh 失败${gone ? "（平台拒绝，需要重新登录）" : ""}:`, error);
+    if (gone) markExpired(key, errZh(error) || "续期被拒绝");
+  };
+  let got: any;
+  try {
+    got = await inScope(key, () => a.refresh(JSON.parse(JSON.stringify(was)), id));
+  } catch (e: any) {
+    // 别的请求（插件自己的 fetch）在这期间已经续好了：不算失败
+    if (secretOf(authFile.read()[key]) !== secretOf(was)) return void loaderCache.delete(key);
+    return fail(e?.signIn === "expired", String(e?.message ?? e));
+  }
+  if (!got || typeof got !== "object") return fail(false, "续期没有返回新的凭据");
+  const { type: _t, ...fields } = got;
+  await authFile.change((all) => {
+    if (secretOf(all[key]) !== secretOf(was) || all[key]?.access !== was?.access) return false;
+    all[key] = { ...was, ...fields, type: "oauth" };
+  });
+  unrenewed.delete(key);
+  clearExpired(key);
+  loaderCache.delete(key);
+  renewLog.set(key, { at: Date.now(), ok: true });
+  log(`${key}: 令牌已续期`);
+}
+// 用账号前：到期了就续，最多等 15 秒（续期继续在后台跑完）
+export async function fresh(key: string) {
+  const r = renewal(key);
+  if (!r) return;
+  let t: any;
+  await Promise.race([r.catch(() => {}), new Promise((ok) => (t = setTimeout(ok, RENEW_WAIT)))]);
+  clearTimeout(t);
+}
+// 后台保活：所有启用、插件支持续期且没声明 keepAlive:false 的账号，到期就续
+export async function keepSignedInAll(): Promise<{ renewed: number; failed: number }> {
+  let renewed = 0, failed = 0;
+  const on = new Set((db.query("SELECT key FROM channels WHERE enabled = 1").all() as any[]).map((r) => r.key));
+  for (const key of Object.keys(authFile.read())) {
+    if (!on.has(key)) continue;
+    const a = authHook(providerOf(key));
+    if (typeof a?.refresh !== "function" || a?.keepAlive === false) continue;
+    const r = renewal(key);
+    if (!r) continue;
+    await r.catch(() => {});
+    const l = renewLog.get(key);
+    if (l?.ok && Date.now() - l.at < 60000) renewed++;
+    else failed++;
+  }
+  return { renewed, failed };
+}
+
+// ---- 0.7.4 chat.headers 钩子（OpenCode 每次对话前调用，插件用来加会话头，如 x-session-id）----
+export async function chatHeaders(key: string, modelKey: string, sessionID: string): Promise<Record<string, string>> {
+  const id = providerOf(key);
+  const hooks = plugins.filter((p) => (p.hooks.auth?.provider ?? p.hooks.provider?.id) === id && typeof p.hooks["chat.headers"] === "function");
+  if (!hooks.length) return {};
+  const info = await providerInfo(key).catch(() => baseInfo(id));
+  const model = { ...(info.models?.[modelKey] ?? {}), id: modelKey, providerID: id };
+  const out: { headers: Record<string, string> } = { headers: {} };
+  for (const h of hooks) {
+    try {
+      await inScope(key, () => h.hooks["chat.headers"]({ sessionID, agent: "build", model, provider: { source: "config", info, options: info.options ?? {} }, message: { id: "msg_" + createHash("sha1").update(sessionID + Date.now()).digest("hex").slice(0, 24), sessionID, role: "user" } }, out));
+    } catch (e: any) {
+      log(`${key}: chat.headers failed:`, e?.message ?? e);
+    }
+  }
+  return Object.fromEntries(Object.entries(out.headers).filter(([, v]) => typeof v === "string"));
+}
+
 export function syncChannels() {
   for (const key of Object.keys(authFile.read())) ensureChannel(key, providerOf(key));
 }
@@ -311,9 +600,12 @@ function instructionsZh(text: string | undefined, provider: string) {
   if (!text) return "";
   if (/[\u4e00-\u9fa5]/.test(text)) return text;
   const name = PROVIDER_ZH[provider]?.name ?? provider;
+  // 设备码 / 验证码写在原文里，翻译时别丢掉
+  if (/\b(code|enter)\b/i.test(text) && /[A-Z0-9]{4,}[-\s]?[A-Z0-9]{3,}/.test(text)) return `在浏览器里打开链接，输入下面原文里的代码并确认授权，完成后这里会自动继续。\n原文：${text}`;
   if (/browser window opens/i.test(text)) return `服务器会在它自己的桌面上打开浏览器（InstaBox 控制台的 Computer 页可以看到），在那里登录 ${name}。没有桌面的话请改用「API Key + 控制台 Token」方式。`;
-  if (/device|authorize/i.test(text)) return `在浏览器里登录 ${name} 并确认授权，完成后这里会自动继续。`;
-  return `在浏览器里登录 ${name}，完成后这里会自动继续。`;
+  const orig = text.length <= 400 ? `\n原文：${text}` : "";
+  if (/device|authorize/i.test(text)) return `在浏览器里登录 ${name} 并确认授权，完成后这里会自动继续。${orig}`;
+  return `在浏览器里登录 ${name}，完成后这里会自动继续。${orig}`;
 }
 type Pending = { provider: string; key: string; method: any; result?: any; status: "waiting" | "ok" | "failed"; error?: string; url?: string; instructions?: string; mode?: string; at: number };
 const pendings = new Map<string, Pending>();
@@ -330,12 +622,56 @@ async function save(key: string, result: any) {
   modelCache.delete(key);
   ensureChannel(key, providerOf(key));
   db.query("UPDATE channels SET last_error = NULL, fail_count = 0 WHERE key = ?").run(key);
+  unrenewed.delete(key);
+  expired.delete(key);
+}
+
+// 0.7.4：按插件的 prompt 约定整理输入——condition 不成立的字段去掉，validate 不通过直接报错，
+// 文件路径类字段收到的是文件内容（JSON）时存成 DATA_DIR/imports 下的文件，把路径交给插件
+function prepInputs(provider: string, m: any, inputs: Record<string, string>) {
+  for (const x of m.prompts ?? []) {
+    if (!x?.key) continue;
+    if (typeof x.condition === "function") {
+      let ok = true;
+      try {
+        ok = !!x.condition(inputs);
+      } catch {}
+      if (!ok) {
+        delete inputs[x.key];
+        continue;
+      }
+    }
+    let v = inputs[x.key];
+    if (isFilePrompt(x) && typeof v === "string" && /^[\[{]/.test(v.trim())) {
+      try {
+        JSON.parse(v.trim());
+      } catch {
+        throw new Error(`「${zhOf(x.messages, x.message) ?? x.key}」粘贴的内容不是有效的 JSON`);
+      }
+      const dir = join(DATA_DIR, "imports");
+      mkdirSync(dir, { recursive: true });
+      const f = join(dir, `${provider}-${createHash("sha256").update(v.trim()).digest("hex").slice(0, 12)}.json`);
+      writeFileSync(f, v.trim(), { mode: 0o600 });
+      inputs[x.key] = v = f;
+    }
+    if (typeof x.validate === "function") {
+      let msg: any;
+      try {
+        msg = x.validate(v ?? "");
+      } catch (e: any) {
+        msg = e?.message ?? String(e);
+      }
+      if (typeof msg === "string" && msg) throw new Error(errZh(msg));
+    }
+  }
+  return inputs;
 }
 
 export async function startSignIn(provider: string, index: number, inputs: Record<string, string> = {}, account?: string) {
   const a = authHook(provider);
   const m = a?.methods?.[index];
   if (!m) throw new Error("没有这个登录方式");
+  inputs = prepInputs(provider, m, { ...inputs });
   const key = account ?? (a.single ? provider : freshKey(provider));
   const id = crypto.randomUUID();
   const p: Pending = { provider, key, method: m, status: "waiting", at: Date.now() };

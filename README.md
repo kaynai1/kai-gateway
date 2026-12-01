@@ -36,7 +36,7 @@ zen-free、workbuddy、loomy、inkstone（书生·端砚）、qoder-cn、trae-cn
 ## 说明
 - 仅供个人用自己的账号学习研究。各渠道服务条款可能禁止自动化或转发调用，风险自负。
 - 渠道插件来自 [magpie-community/plugins](https://github.com/magpie-community/plugins)（MIT）。
-- `plugins/` 中部分渠道（kuku、lobsterai、accio、officeace、doubao-work、modelscope、quwork 等）参考 [Agent2Providers](https://github.com/ProvidersPlugin/Agent2Providers) 的 Rust 实现用 TypeScript 重写，因此本项目以 AGPL-3.0 发布。
+- `plugins/` 中部分渠道（kuku、lobsterai、accio、officeace、doubao-work、modelscope、quwork 等）参考 [Agent2Providers](https://github.com/ProvidersPlugin/Agent2Providers) 的 Rust 实现用 TypeScript 重写；令牌续期、额度用完暂停派单等通用能力参考 magpie 插件宿主约定与 [Agent2API](https://github.com/aimod-cc/Agent2API)，因此本项目以 AGPL-3.0 发布。
 - 可选环境变量：`GW_WORKER_URL`（Cloudflare Worker 地址）、`GW_DOMAINS`（逗号分隔的对外域名，第一个为主域名）。
 
 ## 许可

@@ -202,7 +202,7 @@ await authFile.change((all: any) => {
 });
 const usage: any = await host.usageOf(key);
 ok(!usage.error && (authFile.read() as any)[key].access === "at-3", "proactive refresh (5 min margin)", { access: (authFile.read() as any)[key].access, err: usage.error });
-ok(usage.windows[0].amount === 37.5 && usage.windows[0].limit === 100 && usage.windows[0].resetsAt > Date.now() && usage.windows[1].limit === 600 && usage.windows[1].amount === 180 && /Free/.test(usage.plan), "usage % + 积分", usage);
+ok(usage.windows[0].amount === 37.5 && usage.windows[0].limit === 100 && Date.parse(usage.windows[0].resetsAt) > Date.now() && usage.windows[1].limit === 600 && usage.windows[1].amount === 180 && /Free/.test(usage.plan), "usage % + 积分", usage);
 
 // HTTP 200 + NOT_LOGIN = business auth failure → forced refresh once, then still failing → error with token redacted
 state.quotaMode = "notlogin";

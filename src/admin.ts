@@ -2,7 +2,8 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { allChannels, channel, db, getSetting, setSetting } from "./db";
-import { declaredAtOnce, finishSignIn, providerMeta, providers, removeAccount, signInStatus, startSignIn, submitCallback, usageOf, providerInfo } from "./host";
+import { capabilities, declaredAtOnce, finishSignIn, providerMeta, providers, removeAccount, setPluginOption, signInState, signInStatus, startSignIn, submitCallback, usageOf, providerInfo } from "./host";
+import { clearExhausted, noteUsage } from "./quota";
 import { OUTCOME_ZH } from "./i18n";
 import { publicNotify, updateNotify, sendTo, CHANNELS, CHAN_ZH, notifyCfg, saveNotify } from "./notify";
 import { catalog, json, testChannel } from "./relay";
@@ -19,7 +20,7 @@ import { chatCompletions, type Token } from "./relay";
 const STATIC = join(import.meta.dir, "..", "public");
 const SESSION_MS = 7 * 24 * 3600 * 1000;
 const STARTED = Date.now();
-export const VERSION = "0.7.3";
+export const VERSION = "0.7.4";
 
 // ---- 管理员 ----
 export async function seedAdmin() {
@@ -166,6 +167,18 @@ async function api(req: Request, url: URL, ip: string): Promise<Response> {
 
     case "/api/providers":
       return json(providersView());
+    // 0.7.4：插件选项（auth.options 声明的开关）
+    case "/api/plugin-options": {
+      try {
+        setPluginOption(String(body.provider), String(body.key), !!body.value);
+        return json({ ok: true, options: providerMeta(String(body.provider)).options });
+      } catch (e: any) {
+        return json({ error: e?.message ?? String(e) }, 400);
+      }
+    }
+    // 0.7.4：各渠道能力对照（额度 / 签到 / 续期 / 模型 / 登录方式）
+    case "/api/capabilities":
+      return json(providers().map((id) => ({ id, name: providerMeta(id).name, ...capabilities(id), accounts: allChannels().filter((c) => c.provider === id).length })));
 
     // ---- 渠道 ----
     case "/api/channels/update": {
@@ -187,7 +200,10 @@ async function api(req: Request, url: URL, ip: string): Promise<Response> {
         db.query("UPDATE channels SET proxy = ? WHERE key = ?").run(px, c.key);
         proxyChanged();
       }
-      if (body.uncool) uncool(c.key);
+      if (body.uncool) {
+        uncool(c.key);
+        clearExhausted(c.key);
+      }
       return json({ ok: true });
     }
     case "/api/custom/save":
@@ -221,7 +237,10 @@ async function api(req: Request, url: URL, ip: string): Promise<Response> {
       const key = String(url.searchParams.get("key"));
       try {
         const u = await usageOf(key);
-        if (u) db.query("UPDATE channels SET usage_cache = ?, usage_at = ? WHERE key = ?").run(JSON.stringify(u), Date.now(), key);
+        if (u) {
+          db.query("UPDATE channels SET usage_cache = ?, usage_at = ? WHERE key = ?").run(JSON.stringify(u), Date.now(), key);
+          noteUsage(key, u);
+        }
         return json(u ?? { error: "该渠道不提供额度信息" });
       } catch (e: any) {
         return json({ error: e?.message ?? String(e) });
@@ -347,6 +366,7 @@ async function api(req: Request, url: URL, ip: string): Promise<Response> {
         const next = { ...cur };
         if (Array.isArray(body.modelsShown)) next.modelsShown = body.modelsShown.map(String).slice(0, 500);
         if (body.lowPct !== undefined) next.lowPct = Math.max(0, Math.min(90, Number(body.lowPct) || 0));
+        if (body.skipExhausted !== undefined) next.skipExhausted = !!body.skipExhausted;
         if (typeof body.primary === "string") next.primary = body.primary.trim();
         if (Array.isArray(body.domains)) next.domains = body.domains.map((d: any) => String(d).trim().toLowerCase()).filter((d: string) => /^[a-z0-9.-]+$/.test(d)).slice(0, 20);
         if (typeof body.workerURL === "string" && /^https:\/\//.test(body.workerURL)) next.workerURL = body.workerURL.trim();
@@ -527,6 +547,7 @@ function pluginProviders(today: string) {
         return {
           ...publicChannel(c),
           guard: guardState()[c.key],
+          signin: signInState(c.key),
           usage,
           forecast: forecastText(c.key) || null,
           checkin: l ? { ...l, today: l.day === today, label: OUTCOME_ZH[l.outcome] ?? l.outcome, message: (db.query("SELECT message FROM checkins WHERE channel = ? ORDER BY at DESC LIMIT 1").get(c.key) as any)?.message ?? null } : null,

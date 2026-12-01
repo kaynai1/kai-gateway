@@ -1,7 +1,9 @@
 // 转发：令牌校验 → 选渠道（启用、优先级、权重随机）→ 插件 fetch → 失败换下一个 → 记日志、记用量
 import { anthropicStreamToChat, anthropicToChat, chatToAnthropic } from "./anthropic";
 import { allChannels, channel, db, type Channel } from "./db";
-import { declaredAtOnce, loaderFor, providers } from "./host";
+import { chatHeaders, declaredAtOnce, loaderFor, providers } from "./host";
+import { markUpstream } from "./quota";
+import { createHash } from "node:crypto";
 import { acquire, arrange, coolDown, cooling, QueueFull, withProxyOf } from "./guard";
 import { chInfo, customLoader, isCustom } from "./custom";
 import { chatToResponses, responsesStreamToChat, responsesToChat } from "./responses";
@@ -176,7 +178,23 @@ function watchStream(body: ReadableStream<Uint8Array>, done: (u: Usage, firstMs:
   return a;
 }
 
-type Ctx = { token: Token; ip: string; endpoint: string; model: string; stream: boolean; started: number; body?: any; host?: string };
+type Ctx = { token: Token; ip: string; endpoint: string; model: string; stream: boolean; started: number; body?: any; host?: string; sid?: string };
+
+// 0.7.4：会话 id（给插件的 chat.headers 钩子，如 x-session-id）：客户端给了就用，否则按令牌 + 首条用户消息算一个稳定值
+function textOf(c: any): string {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((p) => (typeof p === "string" ? p : p?.text ?? p?.content ?? "")).join("");
+  return "";
+}
+export function sessionOf(req: Request | null, body: any, tokenId: number): string {
+  const h = (k: string) => req?.headers.get(k) || "";
+  const given = h("x-session-id") || h("session_id") || h("session-id") || h("x-claude-code-session-id") || h("conversation_id") || h("x-conversation-id") || body?.metadata?.session_id || body?.prompt_cache_key || body?.conversation_id || "";
+  if (typeof given === "string" && given.trim()) return given.trim().slice(0, 120);
+  const msgs = Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.input) ? body.input : [];
+  const first = msgs.find((m: any) => m?.role === "user");
+  const seed = `${tokenId}|${body?.metadata?.user_id ?? body?.user ?? ""}|${textOf(body?.system ?? body?.instructions ?? "").slice(0, 500)}|${textOf(first?.content ?? (typeof body?.input === "string" ? body.input : "")).slice(0, 2000)}`;
+  return "ses_" + createHash("sha256").update(seed).digest("hex").slice(0, 26);
+}
 
 function record(ctx: Ctx, ch: Channel | null, status: number, u: Usage, firstMs: number | null, error: string | undefined, retries: number) {
   db.query(
@@ -245,12 +263,15 @@ export async function relay(
       return oaiError(lastErr, 429, "rate_limit_error");
     }
     try {
-      let res = await send(r, plan.path, plan.body, plan.headers ?? {}, signal);
+      const ph = isCustom(r.ch) ? {} : await chatHeaders(r.ch.key, r.modelKey, ctx.sid || sessionOf(null, ctx.body, ctx.token.id)).catch(() => ({}));
+      let res = await send(r, plan.path, plan.body, { ...ph, ...(plan.headers ?? {}) }, signal);
       if (!res.ok) {
         release();
         lastStatus = res.status;
         lastErr = await errText(res);
-        if (res.status === 429) coolDown(r.ch.key, res, lastErr.slice(0, 120));
+        // 0.7.4：402 / 额度类报错 → 这个账号暂停派单到重置时间（没有就 1 小时），并在后台刷新它的额度
+        if (!isCustom(r.ch) && markUpstream(r.ch.key, res.status, lastErr)) import("./scheduler").then((m) => m.refreshUsages(0, [r.ch.key])).catch(() => {});
+        else if (res.status === 429) coolDown(r.ch.key, res, lastErr.slice(0, 120));
         db.query("UPDATE channels SET last_error = ?, last_error_at = ?, fail_count = fail_count + 1 WHERE key = ?").run(lastErr.slice(0, 300), Date.now(), r.ch.key);
         if (RETRY.has(res.status) && n < routes.length - 1) continue;
         record(ctx, r.ch, res.status, { prompt: 0, completion: 0, cached: 0 }, null, lastErr, n);
@@ -324,7 +345,7 @@ export async function chatCompletions(req: Request, token: Token, ip: string) {
   const body = await req.json().catch(() => null);
   if (!body?.model) return oaiError("缺少 model");
   const asked = String(body.model);
-  const ctx: Ctx = { token, ip, endpoint: "/v1/chat/completions", model: asked, stream: !!body.stream, started: Date.now(), body, host: req.headers.get("x-gw-public-host") ?? undefined };
+  const ctx: Ctx = { token, ip, endpoint: "/v1/chat/completions", model: asked, stream: !!body.stream, started: Date.now(), body, host: req.headers.get("x-gw-public-host") ?? undefined, sid: sessionOf(req, body, token.id) };
   return relay(ctx, (r) => {
     if (SDK_ANTHROPIC.includes(r.npm)) {
       return {
@@ -364,7 +385,7 @@ export async function passthrough(req: Request, token: Token, ip: string, path: 
   if (!body?.model) return oaiError("缺少 model");
   const sdk = path === "/messages" ? SDK_ANTHROPIC : SDK_RESPONSES;
   const asked = String(body.model);
-  const ctx: Ctx = { token, ip, endpoint: "/v1" + path, model: asked, stream: !!body.stream, started: Date.now(), body, host: req.headers.get("x-gw-public-host") ?? undefined };
+  const ctx: Ctx = { token, ip, endpoint: "/v1" + path, model: asked, stream: !!body.stream, started: Date.now(), body, host: req.headers.get("x-gw-public-host") ?? undefined, sid: sessionOf(req, body, token.id) };
   const extra: Record<string, string> = {};
   for (const h of ["anthropic-version", "anthropic-beta"]) {
     const v = req.headers.get(h);

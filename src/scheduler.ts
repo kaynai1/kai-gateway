@@ -3,7 +3,8 @@
 // - failed 30 分钟后重试；插件给了 until（如 Qoder 10:00 换日）就到那时再签
 // - 进程内每分钟对一次表；InstaBox 暂停期间不跑，靠外部请求 /cron/checkin 唤醒
 import { allChannels, db, getSetting, setSetting } from "./db";
-import { checkinOf, providerMeta, providers, usageOf } from "./host";
+import { checkinOf, keepSignedInAll, providerMeta, providers, usageOf } from "./host";
+import { exhaustedOf, loadMarks, mainReading, noteUsage, winName } from "./quota";
 import { runWbTasks } from "./wbtasks";
 import { EXTRA_TASK_ZH, runExtraTasks } from "./extratasks";
 import { OUTCOME_ZH, PROVIDER_ZH } from "./i18n";
@@ -147,20 +148,13 @@ const badOut = (o: string) => o === "failed" || o === "captcha";
 const fmtN = (n: number) => (Math.round(n * 10) / 10).toLocaleString("zh-CN");
 const WINZ: Record<string, string> = { "Credits": "套餐积分", "Extra credits": "额外积分", "Total credits": "总积分", "Add-on credits": "加油包" };
 // 主额度窗口的数值（剩余 / 总量），给余额历史和预警用
-export function balanceNum(key: string): { left: number; lim: number | null; until?: string } | null {
+export function balanceNum(key: string): { left: number; lim: number | null; until?: string; unit?: string } | null {
   const row = db.query("SELECT usage_cache FROM channels WHERE key = ?").get(key) as any;
   if (!row?.usage_cache) return null;
   let u: any;
   try { u = JSON.parse(row.usage_cache); } catch { return null; }
-  const wins = (u.windows || []).filter((w: any) => !/estimated|估算/i.test(w.name || ""));
-  const lim = wins.filter((w: any) => typeof w.limit === "number" && w.limit > 0 && typeof w.amount === "number");
-  const main = lim.find((w: any) => !w.aside) || lim[lim.length - 1];
-  if (main) return { left: Math.max(0, main.limit - main.amount), lim: main.limit, until: u.until };
-  const bal = wins.find((w: any) => typeof w.balance === "number");
-  if (bal) return { left: bal.balance, lim: null, until: u.until };
-  const nums = wins.map((w: any) => parseFloat(String(w.display ?? "").replace(/,/g, ""))).filter((n: number) => isFinite(n));
-  if (nums.length) return { left: nums.reduce((a: number, b: number) => a + b, 0), lim: null, until: u.until };
-  return u.until ? { left: NaN, lim: null, until: u.until } : null;
+  const r = mainReading(u);
+  return r ? { left: r.left, lim: r.lim, until: r.until, unit: r.unit } : null;
 }
 export function snapBalances() {
   const day = beijingDay();
@@ -211,16 +205,17 @@ function balanceTextRaw(key: string): string {
   if (!row?.usage_cache) return "";
   let u: any;
   try { u = JSON.parse(row.usage_cache); } catch { return ""; }
+  const ex = exhaustedOf(key);
+  const exTxt = ex ? `，额度已用完${ex.until - Date.now() < 30 * 86400000 ? "（" + new Date(ex.until + 8 * 3600_000).toISOString().slice(5, 16).replace("T", " ") + " 恢复）" : ""}` : "";
+  const r = mainReading(u);
   const wins = (u.windows || []).filter((w: any) => !/estimated|估算/i.test(w.name || ""));
-  const lim = wins.filter((w: any) => typeof w.limit === "number" && w.limit > 0 && typeof w.amount === "number");
-  const main = lim.find((w: any) => !w.aside) || lim[lim.length - 1];
-  if (main) return `余额 ${fmtN(Math.max(0, main.limit - main.amount))} / ${fmtN(main.limit)}`;
-  const bal = wins.find((w: any) => typeof w.balance === "number");
-  if (bal) return `余额 ${fmtN(bal.balance)}${bal.unit && bal.unit !== "credits" ? " " + bal.unit : ""}`;
+  if (r?.kind === "count") return `余额 ${fmtN(r.left)} / ${fmtN(r.lim!)}${r.unit ? " " + r.unit : ""}${exTxt}`;
+  if (r?.kind === "wallet") return `余额 ${fmtN(r.left)}${r.unit ? " " + r.unit : ""}${exTxt}`;
+  if (r?.kind === "percent") return `${winName(r.name)}剩 ${Math.round(r.left)}%${exTxt}`;
   const txt = wins.filter((w: any) => w.display);
-  if (txt.length) return "余额 " + txt.map((w: any) => `${WINZ[w.name] || w.name} ${String(w.display).replace(/\s*credits?$/i, "")}`).join("，");
-  if (u.balance) return `余额 ${u.balance}`;
-  return "";
+  if (txt.length) return "余额 " + txt.map((w: any) => `${WINZ[w.name] || winName(w.name)} ${String(w.display).replace(/\s*credits?$/i, "")}`).join("，") + exTxt;
+  if (u.balance) return `余额 ${u.balance}${exTxt}`;
+  return exTxt ? exTxt.slice(1) : "";
 }
 
 // 低额度、套餐或登录快到期
@@ -232,7 +227,12 @@ export function balanceWarnings() {
     if (!c.enabled) continue;
     const b = balanceNum(c.key);
     const nm = `${PROVIDER_ZH[c.provider]?.name ?? c.provider}${c.name ? " " + c.name : ""}（${c.key}）`;
-    if (b?.lim && isFinite(b.left) && pct > 0 && b.left / b.lim * 100 < pct) out.push(`${nm} 额度只剩 ${fmtN(b.left)} / ${fmtN(b.lim)}`);
+    const ex = exhaustedOf(c.key);
+    if (ex) {
+      out.push(`${nm} ${ex.why}，已暂停派单${ex.until - Date.now() < 30 * 86400000 ? "，" + new Date(ex.until + 8 * 3600_000).toISOString().slice(5, 16).replace("T", " ") + " 恢复" : ""}`);
+      continue;
+    }
+    if (b?.lim && isFinite(b.left) && pct > 0 && b.left / b.lim * 100 < pct) out.push(b.unit === "%" ? `${nm} 额度只剩 ${Math.round(b.left)}%` : `${nm} 额度只剩 ${fmtN(b.left)} / ${fmtN(b.lim)}`);
     const u = b?.until ? Date.parse(b.until) : NaN;
     const f = forecast(c.key);
     if (f && f.days <= 3 && !(b?.lim && b.left / b.lim * 100 < pct)) out.push(`${nm} 按最近的用量${f.days < 1 ? "今天可能用完" : `约 ${Math.round(f.days)} 天后用完`}`);
@@ -312,18 +312,23 @@ export async function refreshUsages(maxAgeMs = 60 * 60 * 1000, only?: string[]) 
   usageRunning = (async () => {
     const ids = new Set(providers().filter((p) => providerMeta(p).usage));
     let n = 0;
+    const spentNow: any[] = [];
     for (const c of allChannels()) {
       if (!ids.has(c.provider) || !c.enabled) continue;
       if (only && !only.includes(c.key)) continue;
       if (c.usage_at && Date.now() - c.usage_at < maxAgeMs) continue;
       try {
         const u = await usageOf(c.key);
-        if (u) db.query("UPDATE channels SET usage_cache = ?, usage_at = ? WHERE key = ?").run(JSON.stringify(u), Date.now(), c.key);
+        if (u) {
+          db.query("UPDATE channels SET usage_cache = ?, usage_at = ? WHERE key = ?").run(JSON.stringify(u), Date.now(), c.key);
+          if (noteUsage(c.key, u)) spentNow.push(c);
+        }
         n++;
       } catch (e: any) {
         db.query("UPDATE channels SET usage_cache = ?, usage_at = ? WHERE key = ?").run(JSON.stringify({ error: e?.message ?? String(e) }), Date.now(), c.key);
       }
     }
+    if (spentNow.length) notifyExhausted(spentNow).catch(() => {});
     return n;
   })();
   try {
@@ -331,6 +336,23 @@ export async function refreshUsages(maxAgeMs = 60 * 60 * 1000, only?: string[]) 
   } finally {
     usageRunning = undefined;
   }
+}
+
+// 0.7.4：账号刚变成「额度用完」时推送一次（同一账号每天最多一次；推送关闭时不发）
+async function notifyExhausted(list: any[]) {
+  const n = notifyCfg();
+  if (n.mode === "off" || !anyEnabled()) return;
+  const day = beijingDay();
+  const sent = getSetting<Record<string, string>>("exhausted_sent", {});
+  const fresh = list.filter((c) => sent[c.key] !== day);
+  if (!fresh.length) return;
+  for (const c of fresh) sent[c.key] = day;
+  setSetting("exhausted_sent", Object.fromEntries(Object.entries(sent).filter(([, d]) => d >= beijingDay(new Date(Date.now() - 7 * 86400000)))));
+  const lines = fresh.map((c) => {
+    const ex = exhaustedOf(c.key);
+    return `- ${PROVIDER_ZH[c.provider]?.name ?? c.provider}${c.name ? " " + c.name : ""}（${c.key}）：${ex?.why ?? "额度已用完"}${ex && ex.until - Date.now() < 30 * 86400000 ? "，" + new Date(ex.until + 8 * 3600_000).toISOString().slice(5, 16).replace("T", " ") + " 恢复" : ""}`;
+  });
+  await notifyAll({ title: `额度用完 ${fresh.length} 个账号`, short: `额度用完${fresh.length}个`, text: lines.join("\n") + "\n\n这些账号已暂停派单（排到最后作后备），额度恢复后自动回到轮询。", bad: 1 } as any);
 }
 
 // 外部唤醒：立刻返回，后台执行；没到今天的签到时刻就等进程内的定时器
@@ -372,9 +394,11 @@ export async function runDaily(trigger: string) {
 
 export function startScheduler() {
   // 备机不自己定时签到，只在主机冷却时由 Worker 唤醒（/cron/checkin）
+  try { loadMarks(); } catch {}
   if ((process.env.GW_NODE || "").toLowerCase() === "b") return;
   const tick = () => {
     refreshUsages().catch(() => {});
+    keepSignedInAll().catch(() => {}); // 0.7.4：到期的令牌在后台续期
     const s = schedule();
     if (!s.enabled || !dueNow()) return;
     runDaily("定时").catch(() => {});

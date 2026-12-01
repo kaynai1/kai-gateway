@@ -5,6 +5,7 @@ import { allChannels, db, getSetting, setSetting } from "./db";
 import { providerMeta, providers } from "./host";
 import { OUTCOME_ZH } from "./i18n";
 import { beijingDay, lastCheckin } from "./scheduler";
+import { exhaustedOf, mainReading } from "./quota";
 import { isCustom } from "./custom";
 import { decStr, encStr } from "./plus";
 
@@ -165,12 +166,10 @@ export function alerts() {
     }
     try {
       const u = c.usage_cache ? JSON.parse(c.usage_cache) : null;
-      const wins = (u?.windows || []).filter((w: any) => typeof w.limit === "number" && w.limit > 0 && typeof w.amount === "number" && !/estimated|估算/i.test(w.name || ""));
-      const main = wins.find((w: any) => !w.aside) || wins[wins.length - 1];
-      if (main) {
-        const left = Math.max(0, main.limit - main.amount);
-        if (left / main.limit < 0.1) out.push({ id: `quota:${c.key}:${today}`, level: "warn", title: `${pname(c.provider)} 额度快用完`, text: `${name(c)}：剩 ${Math.round(left * 10) / 10} / ${main.limit}`, go: "channels" });
-      }
+      const ex = exhaustedOf(c.key);
+      const r = mainReading(u);
+      if (ex) out.push({ id: `spent:${c.key}:${ex.at}`, level: "bad", title: `${pname(c.provider)} 额度已用完`, text: `${name(c)}：${ex.why}，已暂停派单`, go: "channels" });
+      else if (r?.lim && isFinite(r.left) && r.left / r.lim < 0.1) out.push({ id: `quota:${c.key}:${today}`, level: "warn", title: `${pname(c.provider)} 额度快用完`, text: r.unit === "%" ? `${name(c)}：剩 ${Math.round(r.left)}%` : `${name(c)}：剩 ${Math.round(r.left * 10) / 10} / ${r.lim}`, go: "channels" });
     } catch {}
   }
   const soon = Date.now() + 3 * 86400000;

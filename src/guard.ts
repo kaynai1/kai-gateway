@@ -5,6 +5,8 @@
 // 4. 每个账号可单独配置出口代理（http/https），插件对该账号的所有请求都走它
 import { AsyncLocalStorage } from "node:async_hooks";
 import { allChannels, getSetting, type Channel } from "./db";
+import { declaredConcurrency } from "./host";
+import { exhaustedOf, skipExhausted } from "./quota";
 
 export type GuardCfg = { concurrency: number; queueWaitSec: number; cooldownSec: number; atOnce: Record<string, number> };
 const DEFAULT: GuardCfg = { concurrency: 2, queueWaitSec: 60, cooldownSec: 300, atOnce: {} };
@@ -26,7 +28,11 @@ const inflight = new Map<string, number>();
 const waiters = new Map<string, (() => void)[]>();
 function limitOf(ch: Channel) {
   const own = Number((ch as any).max_concurrency) || 0;
-  return own > 0 ? own : Math.max(1, guardCfg().concurrency);
+  if (own > 0) return own;
+  // 0.7.4：插件声明的单账号并发上限（magpie auth.maxConcurrency，如 OrcaTerm / Tabbit 1 个）
+  const g = Math.max(1, guardCfg().concurrency);
+  const d = declaredConcurrency(ch.provider);
+  return d ? Math.min(g, d) : g;
 }
 export function busy(key: string) {
   return inflight.get(key) ?? 0;
@@ -101,12 +107,15 @@ export function uncool(key: string) {
 
 // 排序后的账号：冷却中的去掉；同平台只保留前 N 个在用（按优先级、添加顺序），其余放最后作后备
 export function arrange(provider: string, ordered: Channel[], declared?: number): Channel[] {
-  const live = ordered.filter((c) => !cooling(c.key));
+  let live = ordered.filter((c) => !cooling(c.key));
+  // 0.7.4：额度用完的账号排到最后，只在别的账号都失败时才试（余额回升 / 到重置时间自动恢复）
+  if (skipExhausted()) live = [...live.filter((c) => !exhaustedOf(c.key)), ...live.filter((c) => exhaustedOf(c.key))];
   const n = atOnceOf(provider, declared);
   if (!n || live.length <= n) return live;
-  const stable = [...live].sort((a, b) => b.priority - a.priority || a.created_at - b.created_at);
+  const spent = new Set(skipExhausted() ? live.filter((c) => exhaustedOf(c.key)).map((c) => c.key) : []);
+  const stable = [...live].filter((c) => !spent.has(c.key)).sort((a, b) => b.priority - a.priority || a.created_at - b.created_at);
   const kept = new Set(stable.slice(0, n).map((c) => c.key));
-  return [...live.filter((c) => kept.has(c.key)), ...live.filter((c) => !kept.has(c.key))];
+  return [...live.filter((c) => kept.has(c.key)), ...live.filter((c) => !kept.has(c.key) && !spent.has(c.key)), ...live.filter((c) => spent.has(c.key))];
 }
 
 // ---- 每账号代理 ----
@@ -160,10 +169,11 @@ export function validProxy(p: string) {
 }
 
 export function guardState() {
-  const out: Record<string, { busy: number; coolUntil?: number; why?: string }> = {};
+  const out: Record<string, any> = {};
   for (const c of allChannels()) {
     const cl = cooling(c.key);
-    out[c.key] = { busy: busy(c.key), ...(cl ? { coolUntil: cl.until, why: cl.why } : {}) };
+    const ex = exhaustedOf(c.key);
+    out[c.key] = { busy: busy(c.key), ...(cl ? { coolUntil: cl.until, why: cl.why } : {}), ...(ex ? { exhaustedUntil: ex.until, exhaustedWhy: ex.why, exhaustedFrom: ex.from } : {}) } as any;
   }
   return out;
 }
