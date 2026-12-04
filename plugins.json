@@ -294,6 +294,21 @@
       "only": [
         "quwork"
       ]
+    },
+    {
+      "dir": "../ref/plugins/packages/stepcode"
+    },
+    {
+      "dir": "../ref/plugins/packages/deveco"
+    },
+    {
+      "dir": "../ref/plugins/packages/meoo"
+    },
+    {
+      "dir": "../ref/plugins/packages/qwen-token-plan-cookie"
+    },
+    {
+      "dir": "../ref/plugins/packages/subq"
     }
   ]
 }
