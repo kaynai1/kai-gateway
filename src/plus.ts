@@ -276,14 +276,14 @@ export function noteHost(host: string | null) {
 }
 export function domainList() {
   const cfg = getSetting<any>("plus", {});
-  const known: string[] = cfg.domains ?? (process.env.GW_DOMAINS || "").split(",").filter(Boolean);
+  const known: string[] = cfg.domains ?? (process.env.GW_DOMAINS || "").split(",").map((x) => x.trim()).filter(Boolean);
   const rows = db.query("SELECT * FROM domains").all() as any[];
   const by = new Map(rows.map((r) => [r.host, r]));
   const hosts = [...new Set([...known, ...rows.map((r) => r.host)])];
   return hosts.map((h) => {
     const r = by.get(h);
     const idle = r ? Date.now() - r.last_at : null;
-    return { host: h, last_at: r?.last_at ?? null, n: r?.n ?? 0, primary: h === (cfg.primary || (process.env.GW_DOMAINS || "").split(",")[0] || ""), stale: idle == null ? null : idle > 3 * 86400000 };
+    return { host: h, last_at: r?.last_at ?? null, n: r?.n ?? 0, primary: h === (cfg.primary || (process.env.GW_DOMAINS || "").split(",")[0]?.trim() || ""), stale: idle == null ? null : idle > 3 * 86400000 };
   });
 }
 

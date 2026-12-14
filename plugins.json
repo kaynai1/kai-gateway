@@ -309,6 +309,9 @@
     },
     {
       "dir": "../ref/plugins/packages/subq"
+    },
+    {
+      "dir": "../ref/plugins/packages/comate"
     }
   ]
 }

@@ -1,5 +1,6 @@
 // 版本更新说明：每次改 VERSION 时在最前面加一条（一两句话，中文）。网关更新后会把这里的内容推送到 QQ。
 export const CHANGES: Record<string, string> = {
+  "0.7.7": "新增渠道：百度文心快码 Comate（设备登录或粘贴 License/Cookie）；magpie 插件库同步到最新（WorkBuddy、Cursor、Kiro、Qoder、Trae、ZCode、MiniMax 等更新）。需要在渠道页登录 Comate 账号。",
   "0.7.6": "新增 4 个渠道：DevEco Code（华为账号）、Meoo 秒悟（含每日签到）、通义 Token Plan（Cookie 额度）、SubQ；magpie 插件库同步到最新（WorkBuddy、Loomy、Qoder、Trae、ZCode 等更新）。需要在渠道页登录对应账号。",
   "0.7.5": "新增第三台常驻备机 c（Nodaroo 免费服务器，Worker 直连其公网端口并带访问密钥）：主机冷却或连不上时先切 c，c 也不通再切 InstaBox 备机 b；c 一直在线，每 5 分钟跟随主机的数据和代码，代签前先同步签到记录，同一天不会重复签到。",
   "0.7.4": "全部 58 个渠道补齐上游插件能力：令牌到期前自动续期（OrcaTerm、MClaw、Grok、Warp、Factory 等不再过期），插件选项开关，登录弹窗支持条件输入项、中文标签和粘贴凭据文件；额度卡片支持百分比窗口、钱包余额和到期批次，渠道页显示能力标签；额度用完的账号暂停派单并推送提醒，恢复后自动回到轮询。",

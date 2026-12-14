@@ -59,6 +59,7 @@ export const PROVIDER_ZH: Record<string, { name: string; vendor: string; color: 
   "meoo": { name: "Meoo 秒悟", vendor: "秒悟", color: "#2563eb", site: "https://www.meoo.com", tip: "Meoo 账号登录，显示积分余额，支持每日登录签到。" },
   "qwen-token-plan-cookie": { name: "通义 Token Plan（Cookie）", vendor: "阿里云", color: "#6d28d9", site: "https://bailian.console.aliyun.com", tip: "填 Token Plan API Key 使用模型；可另贴控制台 Cookie 只读额度。" },
   "subq": { name: "SubQ", vendor: "SubQ", color: "#0ea5e9", site: "https://subq.ai", tip: "填 SubQ API Key 即可使用。" },
+  "comate": { name: "文心快码 Comate", vendor: "百度", color: "#2932e1", site: "https://comate.baidu.com", tip: "百度账号设备登录，或粘贴 Comate License / Cookie，使用文心快码模型。" },
   "sensenova-token-plan": { name: "SenseNova 日日新", vendor: "商汤科技", color: "#7c3aed", site: "https://platform.sensenova.cn", tip: "账号密码登录可显示积分池和 5 小时 / 7 天窗口；只填 API Key 不显示额度。" },
   v0: { name: "v0", vendor: "Vercel v0", color: "#000000", site: "https://v0.dev", tip: "填 v0 Platform API key。上游没有余额接口。" },
   warp: { name: "Warp", vendor: "Warp 终端", color: "#1e293b", site: "https://warp.dev", tip: "粘贴 Warp 的 refresh token；卡片显示 AI 请求额度。" },
